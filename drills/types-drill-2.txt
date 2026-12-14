@@ -1,0 +1,56 @@
+===META===
+topic: types
+level: drill
+try: [type(value).__name__ for value in ROW]
+===TITLE===
+Add up a spreadsheet row
+===TASK===
+row_total(cells) should add up only the numbers in a row; text, empty cells and the True/False tick boxes do not count.
+===SETUP===
+ROW = [12, "n/a", True, 2.5, None, False, 4, True]
+
+
+def reset():
+    pass
+===CODE===
+def is_number(cell):
+    """True for an int or a float.
+
+    Tick-box cells arrive as True or False. They are not numbers and
+    must not be counted, and neither are text or empty (None) cells.
+    """
+    return isinstance(cell, (int, float))
+
+
+def row_total(cells):
+    """Return the sum of the numeric cells in a row."""
+    return sum(cell for cell in cells if is_number(cell))
+
+
+if __name__ == "__main__":
+    print("numbers:", [cell for cell in ROW if is_number(cell)])
+    print("total:", row_total(ROW))
+===HELPERS===
+ROW
+    A sample row: [12, "n/a", True, 2.5, None, False, 4, True]. The numbers are 12, 2.5 and 4.
+===TESTS===
+def test_row_total():
+    assert row_total(ROW) == 18.5, "12 + 2.5 + 4 is 18.5, got %r" % (row_total(ROW),)
+
+
+def test_tick_boxes_are_not_numbers():
+    assert is_number(3) and is_number(0.5) and not is_number("7") and not is_number(None), "plain cases are off"
+    assert not is_number(True) and not is_number(False), "True and False are tick boxes, not numbers"
+
+
+def test_empty_row():
+    assert row_total([]) == 0 and row_total(["x", None]) == 0, "a row with no numbers adds up to 0"
+===BUG===
+summary: isinstance(True, int) is True, so tick boxes are counted as 1 and 0
+runtime: bool is a subclass of int in Python, so is_number(True) returns True. The two True cells each add 1 to the sum and row_total(ROW) returns 20.5 where 18.5 is right. No exception.
+explain: True and False pass an isinstance check against int. To keep them out, exclude bool explicitly before accepting int or float.
+---find---
+    return isinstance(cell, (int, float))
+---replace---
+    return isinstance(cell, (int, float)) and not isinstance(cell, bool)
+===END===

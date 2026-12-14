@@ -1,0 +1,153 @@
+===META===
+topic: mutable_state
+level: file
+try: Room("Oak", 2).attendees is Room("Elm", 2).attendees
+===TITLE===
+Training room seating
+===TASK===
+Each room should keep its own attendee list, each seating plan its own grid, and asking for the names in alphabetical order should not reshuffle a room's booking order.
+===SETUP===
+PEOPLE = ["dev", "ana", "chloe", "ben"]
+
+
+def reset():
+    pass
+===CODE===
+"""Bookings and seating plans for training rooms.
+
+A Room records who is booked into it, in booking order. A seating plan is
+a dict based on TEMPLATE, with a grid of seats that starts out empty.
+"""
+import copy
+
+TEMPLATE = {"room": "", "rows": [["", ""], ["", ""]], "notes": []}
+
+
+class Room:
+    """One training room and the people booked into it."""
+    attendees = []
+
+    def __init__(self, name, seats):
+        self.name = name
+        self.seats = seats
+
+    def book(self, person):
+        """Book a person in if a seat is free. Returns True if they got one."""
+        if len(self.attendees) >= self.seats:
+            return False
+        self.attendees.append(person)
+        return True
+
+
+def names(room):
+    """Return the attendees' names in alphabetical order.
+
+    The room keeps its own list in booking order; that must not change.
+    """
+    people = room.attendees
+    people.sort()
+    return people
+
+
+def new_plan(room_name):
+    """Return a fresh, empty seating plan for a room, based on TEMPLATE.
+
+    Filling in one plan must never change TEMPLATE or any other plan.
+    """
+    plan = dict(TEMPLATE)
+    plan["room"] = room_name
+    return plan
+
+
+def seat(plan, row, col, person):
+    """Put a person on one seat of a plan and return the plan."""
+    plan["rows"][row][col] = person
+    return plan
+
+
+def free_seats(plan):
+    """Return how many seats of a plan are still empty."""
+    return sum(1 for row in plan["rows"] for cell in row if cell == "")
+
+
+def duplicate(plan):
+    """Return an independent copy of a plan, for trying out changes."""
+    return copy.deepcopy(plan)
+
+
+if __name__ == "__main__":
+    oak, elm = Room("Oak", 2), Room("Elm", 3)
+    print("booked into Oak:", [person for person in PEOPLE if oak.book(person)])
+    print("Elm's attendees before anyone booked it:", elm.attendees)
+    print("Oak by name:", names(oak), "| Oak in booking order:", oak.attendees)
+    first = seat(new_plan("Oak"), 0, 0, "dev")
+    second = new_plan("Elm")
+    print("free seats in the untouched Elm plan:", free_seats(second), "| template:", TEMPLATE["rows"])
+===HELPERS===
+PEOPLE
+    Sample input: ["dev", "ana", "chloe", "ben"], in the order they ask for a seat.
+TEMPLATE (in your code)
+    The blank seating plan every new plan starts from: a 2 by 2 grid of empty seats and an empty notes list.
+===TESTS===
+def test_rooms_keep_separate_lists():
+    oak, elm = Room("Oak", 2), Room("Elm", 3)
+    assert [oak.book(person) for person in PEOPLE] == [True, True, False, False], "Oak has two seats"
+    assert elm.attendees == [] and elm.book("eli") is True, "Elm should still be empty, it has %r" % (elm.attendees,)
+
+
+def test_names_does_not_reorder_the_room():
+    room = Room("Oak", 4)
+    for person in PEOPLE:
+        room.book(person)
+    assert names(room) == ["ana", "ben", "chloe", "dev"], "names should be alphabetical"
+    assert room.attendees == ["dev", "ana", "chloe", "ben"], "the room's booking order changed: %r" % (room.attendees,)
+
+
+def test_plans_do_not_share_seats():
+    first = seat(new_plan("Oak"), 0, 0, "dev")
+    second = new_plan("Elm")
+    assert free_seats(first) == 3 and free_seats(second) == 4, "the Elm plan should be empty, it has %d free seats" % free_seats(second)
+    assert TEMPLATE["rows"] == [["", ""], ["", ""]], "TEMPLATE was changed: %r" % (TEMPLATE["rows"],)
+
+
+def test_plan_basics():
+    plan = new_plan("Oak")
+    assert plan["room"] == "Oak" and TEMPLATE["room"] == "" and duplicate(plan) == plan and duplicate(plan) is not plan, "new_plan or duplicate is off"
+===BUG===
+type: mutable_state
+summary: attendees is a class attribute, so every room shares one list
+runtime: The list is created once, on the class. self.attendees.append() finds that shared list for every instance, so people booked into Oak also appear in Elm: after Oak takes dev and ana, elm.attendees is ["dev", "ana"] and Elm, with three seats, has room for only one more. No exception.
+explain: State that belongs to one object has to be created in __init__ and stored on self. A mutable value in the class body is shared by all instances.
+---find---
+    attendees = []
+
+    def __init__(self, name, seats):
+        self.name = name
+        self.seats = seats
+---replace---
+
+    def __init__(self, name, seats):
+        self.name = name
+        self.seats = seats
+        self.attendees = []
+===BUG===
+type: mutable_state
+summary: sorts the room's own list in place
+runtime: people is another name for room.attendees, not a copy. people.sort() reorders that one list, so after names(room) the room's attendees are ["ana", "ben", "chloe", "dev"] and the booking order is lost. No exception.
+explain: Assigning a list to a new name does not copy it. sorted() builds a new, sorted list and leaves the original alone.
+---find---
+    people = room.attendees
+    people.sort()
+    return people
+---replace---
+    return sorted(room.attendees)
+===BUG===
+type: mutable_state
+summary: dict(TEMPLATE) copies the outer dict but shares the nested lists
+runtime: The new plan gets its own "room" key, but plan["rows"] is still the very list that TEMPLATE holds. Seating dev in the Oak plan writes into the template's grid, so the Elm plan made afterwards starts with dev in it: it has 3 free seats where 4 are expected, and TEMPLATE["rows"] is [["dev", ""], ["", ""]]. No exception.
+explain: dict(), .copy() and slicing make shallow copies: one level deep. A structure with lists inside it needs copy.deepcopy().
+---find---
+    plan = dict(TEMPLATE)
+---replace---
+    plan = copy.deepcopy(TEMPLATE)
+===END===

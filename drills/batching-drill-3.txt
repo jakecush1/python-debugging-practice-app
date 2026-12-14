@@ -1,0 +1,81 @@
+===META===
+topic: batching
+level: drill
+try: upload(ROWS[:2])
+===TITLE===
+Upload rows in batches
+===TASK===
+upload_all(rows) should upload the rows five at a time and return the number of calls it made, which is zero when there are no rows.
+===SETUP===
+ROWS = ["row-%02d" % n for n in range(1, 13)]
+UPLOADED = []
+
+
+def reset():
+    UPLOADED.clear()
+
+
+def upload(batch):
+    if len(UPLOADED) > 100:
+        raise RuntimeError("upload called more than 100 times (infinite loop?)")
+    if not batch:
+        raise ValueError("upload() got an empty batch")
+    if len(batch) > 5:
+        raise ValueError("upload() takes at most 5 rows, got %d" % len(batch))
+    UPLOADED.append(list(batch))
+===CODE===
+def upload_all(rows, size=5):
+    """Upload rows with upload(batch), at most size rows per call.
+
+    Returns the number of calls made. No rows means no calls.
+    """
+    calls = 0
+    start = 0
+    while True:
+        upload(rows[start:start + size])
+        calls += 1
+        start += size
+        if start >= len(rows):
+            break
+    return calls
+
+
+if __name__ == "__main__":
+    print("calls for 12 rows:", upload_all(ROWS), [len(batch) for batch in UPLOADED])
+    print("calls for no rows:", upload_all([]))
+===HELPERS===
+upload(batch)
+    Fake storage API. Takes a list of 1 to 5 rows. An empty list or more than 5 rows raises ValueError.
+ROWS
+    Twelve sample rows, "row-01" to "row-12".
+UPLOADED
+    Every batch accepted so far, in order.
+===TESTS===
+def test_twelve_rows():
+    assert upload_all(ROWS) == 3 and [len(batch) for batch in UPLOADED] == [5, 5, 2], "12 rows should go up as 5, 5, 2"
+
+
+def test_exact_multiple():
+    assert upload_all(ROWS[:10]) == 2 and [len(batch) for batch in UPLOADED] == [5, 5], "10 rows should take exactly 2 calls"
+
+
+def test_no_rows_no_calls():
+    assert upload_all([]) == 0, "no rows should mean no calls"
+    assert UPLOADED == [], "nothing should have been uploaded"
+===BUG===
+summary: the loop uploads once before it checks whether anything is left
+runtime: The body runs before the exit test. With an empty list the first pass calls upload([]), and the API raises ValueError: upload() got an empty batch. Lists that are not empty work.
+explain: A loop that tests at the bottom always runs at least once. Testing at the top handles zero rows: while start < len(rows).
+---find---
+    while True:
+        upload(rows[start:start + size])
+        calls += 1
+        start += size
+        if start >= len(rows):
+            break
+---replace---
+    while start < len(rows):
+        upload(rows[start:start + size])
+        calls += 1
+        start += size
+===END===

@@ -1,0 +1,184 @@
+===META===
+topic: api_calls
+level: file
+try: requests.get(API + "/flags", headers=auth(TOKEN), params={"enabled": "true"}).json()
+===TITLE===
+Feature flag admin client
+===TASK===
+The client should list flags (optionally only enabled or disabled ones), create a flag and toggle one, using the request shape each endpoint documents.
+===SETUP===
+import mockhttp
+
+API = "https://flags.example.test"
+TOKEN = "t0ken-123"
+FLAGS = {}
+
+
+def reset():
+    FLAGS.clear()
+    FLAGS.update({"dark-mode": True, "new-checkout": False, "beta-search": True, "old-export": False})
+
+
+def _flag(key):
+    return {"key": key, "enabled": FLAGS[key]}
+
+
+def _server(request):
+    if request.headers.get("Authorization") != "Bearer " + TOKEN:
+        return 401, {"error": "missing or malformed bearer token"}
+    parts = request.path.strip("/").split("/")
+    method = request.method
+    if parts == ["flags"] and method == "GET":
+        wanted = request.query.get("enabled")
+        if wanted not in (None, "true", "false"):
+            return 400, {"error": "enabled must be true or false, got %r" % wanted}
+        return {"flags": [_flag(key) for key in sorted(FLAGS) if wanted is None or FLAGS[key] == (wanted == "true")]}
+    if parts == ["flags"] and method == "POST":
+        body = request.json
+        if not isinstance(body, dict) or not body.get("key"):
+            return 422, {"error": "key is required in a JSON body"}
+        if body["key"] in FLAGS:
+            return 409, {"error": "that flag exists"}
+        FLAGS[body["key"]] = bool(body.get("enabled", False))
+        return 201, {"flag": _flag(body["key"])}
+    if len(parts) == 3 and parts[0] == "flags" and parts[2] == "toggle":
+        if parts[1] not in FLAGS:
+            return 404, {"error": "no such flag"}
+        if method != "POST":
+            return 405, {"error": "toggle needs POST"}
+        FLAGS[parts[1]] = not FLAGS[parts[1]]
+        return {"flag": _flag(parts[1])}
+    return 404, {"error": "no such route: %s %s" % (method, request.path)}
+
+
+mockhttp.serve(_server)
+reset()
+===CODE===
+"""Admin client for the feature flag service.
+
+Every request needs "Authorization: Bearer <token>". The service wraps a
+single flag as {"flag": {"key": ..., "enabled": ...}} and a list of flags
+as {"flags": [...]}.
+"""
+import requests
+
+
+def auth(token):
+    """Return the headers every request needs."""
+    return {"Authorization": "Bearer " + token}
+
+
+def list_flags(token, enabled=None):
+    """Return the keys of the flags, sorted.
+
+    With enabled=True or enabled=False only the flags in that state.
+    GET /flags takes the query parameter enabled, whose value must be
+    the text "true" or "false".
+    """
+    params = {}
+    if enabled is not None:
+        params["enabled"] = enabled
+    resp = requests.get(API + "/flags", headers=auth(token), params=params)
+    resp.raise_for_status()
+    return [flag["key"] for flag in resp.json()["flags"]]
+
+
+def create_flag(token, key, enabled=False):
+    """Create a flag and return its key.
+
+    POST /flags takes a JSON body {"key": ..., "enabled": ...} and
+    answers 201 with {"flag": {"key": ..., "enabled": ...}}.
+    """
+    resp = requests.post(API + "/flags", headers=auth(token), json={"key": key, "enabled": enabled})
+    resp.raise_for_status()
+    return resp.json()["key"]
+
+
+def toggle(token, key):
+    """Flip a flag and return its new state, True or False.
+
+    POST /flags/<key>/toggle takes no body and answers
+    {"flag": {"key": ..., "enabled": ...}}.
+    """
+    resp = requests.get("%s/flags/%s/toggle" % (API, key), headers=auth(token))
+    resp.raise_for_status()
+    return resp.json()["flag"]["enabled"]
+
+
+def turn_off_everything(token):
+    """Switch off every enabled flag and return the keys that were switched off."""
+    switched = []
+    for key in list_flags(token, enabled=True):
+        if toggle(token, key) is False:
+            switched.append(key)
+    return switched
+
+
+if __name__ == "__main__":
+    print("all flags:", list_flags(TOKEN))
+    print("enabled:", list_flags(TOKEN, enabled=True))
+    print("created:", create_flag(TOKEN, "fast-login", enabled=True))
+    print("new-checkout is now:", toggle(TOKEN, "new-checkout"))
+    print("switched off:", turn_off_everything(TOKEN), "| still enabled:", list_flags(TOKEN, enabled=True))
+===HELPERS===
+requests (the real library)
+    Calls go to this drill's fake flag service. Nothing leaves the page.
+API, TOKEN
+    "https://flags.example.test" and a valid token (sent as "Authorization: Bearer <TOKEN>").
+GET /flags                 -> 200 {"flags": [{"key": ..., "enabled": ...}, ...]}, sorted by key.
+                              Optional query parameter enabled: the text true or false. Anything else answers 400.
+POST /flags                -> 201 {"flag": {...}}; JSON body {"key": ..., "enabled": ...}; 409 if the key exists
+POST /flags/<key>/toggle   -> 200 {"flag": {...}} with the new state; 405 for any other method; 404 for an unknown key
+FLAGS
+    The service's data: {"dark-mode": True, "new-checkout": False, "beta-search": True, "old-export": False} at the start.
+mockhttp.calls
+    The requests received so far: mockhttp.calls[-1].method, .url, .query, .json.
+===TESTS===
+def test_list_all():
+    assert list_flags(TOKEN) == ["beta-search", "dark-mode", "new-checkout", "old-export"], "all four flags should be listed"
+
+
+def test_list_filtered():
+    assert list_flags(TOKEN, enabled=True) == ["beta-search", "dark-mode"], "the enabled flags are beta-search and dark-mode"
+    assert list_flags(TOKEN, enabled=False) == ["new-checkout", "old-export"], "the disabled flags are new-checkout and old-export"
+
+
+def test_create_flag():
+    assert create_flag(TOKEN, "fast-login", enabled=True) == "fast-login" and FLAGS["fast-login"] is True, "the new flag should be created and its key returned"
+
+
+def test_toggle():
+    assert toggle(TOKEN, "new-checkout") is True and FLAGS["new-checkout"] is True, "new-checkout should now be on"
+    assert toggle(TOKEN, "new-checkout") is False, "toggling again should switch it off"
+
+
+def test_turn_off_everything():
+    assert turn_off_everything(TOKEN) == ["beta-search", "dark-mode"] and not any(FLAGS.values()), "every flag should end up off"
+===BUG===
+type: api_calls
+summary: sends the Python value True, which becomes "True" in the URL
+runtime: requests turns the parameter into text with str(), so the URL ends in ?enabled=True with a capital T. The service accepts only true or false, answers 400, and raise_for_status() raises requests.HTTPError: 400 Client Error.
+explain: Query parameters are text, and the service documents the exact words. Convert the bool yourself: "true" if enabled else "false".
+---find---
+        params["enabled"] = enabled
+---replace---
+        params["enabled"] = "true" if enabled else "false"
+===BUG===
+type: dicts_json
+summary: reads the key from the top level, but the flag is wrapped in "flag"
+runtime: The service answers 201 with {"flag": {"key": "fast-login", "enabled": true}}. resp.json()["key"] looks for "key" beside "flag", not inside it, and raises KeyError: 'key'. The flag has already been created on the server.
+explain: The response is an envelope. The fields of the flag are one level down: resp.json()["flag"]["key"].
+---find---
+    return resp.json()["key"]
+---replace---
+    return resp.json()["flag"]["key"]
+===BUG===
+type: api_calls
+summary: uses GET for an endpoint that changes state and requires POST
+runtime: The request is GET /flags/new-checkout/toggle. The service answers 405 ("toggle needs POST") and raise_for_status() raises requests.HTTPError: 405 Client Error. The flag is not changed.
+explain: GET is for reading. An endpoint that changes something is called with the verb its documentation gives, here POST.
+---find---
+    resp = requests.get("%s/flags/%s/toggle" % (API, key), headers=auth(token))
+---replace---
+    resp = requests.post("%s/flags/%s/toggle" % (API, key), headers=auth(token))
+===END===

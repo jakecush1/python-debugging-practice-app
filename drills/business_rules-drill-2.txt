@@ -1,0 +1,58 @@
+===META===
+topic: business_rules
+level: drill
+try: [minimum for minimum, name in TIERS if 2500 >= minimum]
+===TITLE===
+Loyalty tier for a customer
+===TASK===
+tier_for(spend) should return the highest loyalty tier whose minimum spend the customer has reached.
+===SETUP===
+CUSTOMERS = {"ana": 120, "ben": 500, "chloe": 1999, "dev": 2500}
+
+
+def reset():
+    pass
+===CODE===
+TIERS = [(0, "bronze"), (500, "silver"), (2000, "gold")]
+
+
+def tier_for(spend):
+    """Return the highest tier whose minimum spend the customer has reached: 500 is silver."""
+    for minimum, name in TIERS:
+        if spend >= minimum:
+            return name
+    return TIERS[0][1]
+
+
+def tiers(customers):
+    """Return {customer: tier name}."""
+    return {name: tier_for(spend) for name, spend in customers.items()}
+
+
+if __name__ == "__main__":
+    print(tiers(CUSTOMERS))
+===HELPERS===
+CUSTOMERS
+    Sample input, total spend per customer: {"ana": 120, "ben": 500, "chloe": 1999, "dev": 2500}.
+TIERS (in your code)
+    The loyalty tiers and the spend each one starts at: bronze from 0, silver from 500, gold from 2000.
+===TESTS===
+def test_tiers():
+    assert tiers(CUSTOMERS) == {"ana": "bronze", "ben": "silver", "chloe": "silver", "dev": "gold"}, "tiers are off: %r" % (tiers(CUSTOMERS),)
+
+
+def test_boundaries():
+    assert tier_for(499) == "bronze" and tier_for(500) == "silver" and tier_for(2000) == "gold", "the tier boundaries are off"
+
+
+def test_zero_spend():
+    assert tier_for(0) == "bronze", "a new customer is bronze"
+===BUG===
+summary: the rules are tried from the lowest tier up, and the first one always matches
+runtime: Every spend is at least 0, so the first pass of the loop, bronze, matches and returns. No customer ever gets past bronze: tiers(CUSTOMERS) is bronze for all four, including dev with a spend of 2500. No exception.
+explain: When several rules can match and the most demanding one should win, test that one first. Walk the tiers from highest to lowest: for minimum, name in reversed(TIERS).
+---find---
+    for minimum, name in TIERS:
+---replace---
+    for minimum, name in reversed(TIERS):
+===END===

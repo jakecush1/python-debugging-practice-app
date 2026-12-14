@@ -1,0 +1,80 @@
+===META===
+topic: web_crawler
+level: drill
+try: get_links("/blog")
+===TITLE===
+Crawl a small site
+===TASK===
+crawl(start) should return every page reachable from start exactly once, in the order first discovered.
+===SETUP===
+SITE = {
+    "/": ["/about", "/blog"],
+    "/about": ["/", "/team"],
+    "/blog": ["/blog/1", "/blog/2", "/"],
+    "/blog/1": ["/blog"],
+    "/blog/2": ["/blog", "/team"],
+    "/team": [],
+}
+_calls = {"get_links": 0}
+
+
+def reset():
+    _calls["get_links"] = 0
+
+
+def get_links(url):
+    _calls["get_links"] += 1
+    if _calls["get_links"] > 200:
+        raise RuntimeError("get_links called too many times (infinite loop?)")
+    if url not in SITE:
+        raise LookupError("404: no page at %s" % url)
+    return list(SITE[url])
+===CODE===
+def crawl(start):
+    """Return every page reachable from start, each exactly once, in the
+    order first discovered (breadth-first). The result includes start.
+
+    get_links(url) returns the list of URLs that page links to.
+    """
+    seen = [start]
+    queue = [start]
+    while queue:
+        url = queue.pop(0)
+        for link in get_links(url):
+            if link not in queue:
+                seen.append(link)
+                queue.append(link)
+    return seen
+
+
+if __name__ == "__main__":
+    pages = crawl("/")
+    print(len(pages), "pages:", pages)
+===HELPERS===
+get_links(url) -> list of str
+    The URLs that the page at url links to, in page order. Raises LookupError for a page that does not exist.
+    Example: get_links("/blog") -> ["/blog/1", "/blog/2", "/"]
+SITE
+    The whole fake site as {url: [links]}. Six pages, and the links form cycles (pages link back to "/").
+===TESTS===
+def test_every_page_once_in_discovery_order():
+    got = crawl("/")
+    assert got == ["/", "/about", "/blog", "/team", "/blog/1", "/blog/2"], "expected the six pages in breadth-first order, got %r" % (got[:10],)
+
+
+def test_no_page_fetched_twice():
+    crawl("/")
+    assert _calls["get_links"] == 6, "six pages should mean six fetches, made %d" % _calls["get_links"]
+
+
+def test_start_in_the_middle():
+    assert sorted(crawl("/blog/1")) == sorted(SITE), "every page is reachable from /blog/1"
+===BUG===
+summary: checks the queue instead of the seen list
+runtime: When "/about" is processed, its link "/" is no longer in the queue (it was popped), so "/" is added again and the crawl goes round the cycle for ever. The fake stops it: RuntimeError: get_links called too many times (infinite loop?).
+explain: The queue only holds pages still waiting; a page that has already been processed has left it. Membership has to be tested against seen, which remembers everything discovered so far.
+---find---
+            if link not in queue:
+---replace---
+            if link not in seen:
+===END===

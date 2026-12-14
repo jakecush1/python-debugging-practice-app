@@ -1,0 +1,85 @@
+===META===
+topic: api_calls
+level: drill
+try: requests.get(API + "/orders/2", headers={"Authorization": "Bearer expired"}).status_code
+===TITLE===
+Order status lookup
+===TASK===
+order_status(token, order_id) should return the order's status, "not found" for a 404, and raise for any other error such as a rejected token.
+===SETUP===
+import mockhttp
+
+API = "https://api.example.test"
+TOKEN = "t0ken-123"
+ORDERS = {1: "packed", 2: "shipped", 3: "delivered"}
+
+
+def reset():
+    pass
+
+
+def _server(request):
+    if request.headers.get("Authorization") != "Bearer " + TOKEN:
+        return 401, {"error": "token expired or malformed"}
+    parts = request.path.strip("/").split("/")
+    if request.method == "GET" and len(parts) == 2 and parts[0] == "orders" and parts[1].isdigit():
+        if int(parts[1]) in ORDERS:
+            return {"id": int(parts[1]), "status": ORDERS[int(parts[1])]}
+        return 404, {"error": "no such order"}
+    return 404, {"error": "not found"}
+
+
+mockhttp.serve(_server)
+===CODE===
+import requests
+
+
+def order_status(token, order_id):
+    """Return the order's status, or "not found" when the API answers 404.
+
+    Any other error status, such as 401 for a rejected token, raises
+    requests.HTTPError.
+    """
+    resp = requests.get("%s/orders/%d" % (API, order_id), headers={"Authorization": "Bearer " + token})
+    return resp.json().get("status", "not found")
+
+
+if __name__ == "__main__":
+    print("order 2:", order_status(TOKEN, 2), "| order 99:", order_status(TOKEN, 99))
+    try:
+        print("with an expired token:", order_status("expired", 2))
+    except requests.HTTPError as error:
+        print("with an expired token: HTTPError", error.response.status_code)
+===HELPERS===
+requests (the real library)
+    Calls go to this drill's fake API. Nothing leaves the page.
+API, TOKEN
+    "https://api.example.test" and a valid token (sent as "Authorization: Bearer <TOKEN>").
+GET /orders/<id> -> 200 {"id": 2, "status": "shipped"}
+    404 {"error": "no such order"} for an unknown id, 401 {"error": ...} for a missing or wrong token.
+ORDERS
+    The orders on the server: {1: "packed", 2: "shipped", 3: "delivered"}.
+===TESTS===
+def test_known_and_unknown_orders():
+    assert order_status(TOKEN, 2) == "shipped" and order_status(TOKEN, 99) == "not found", "order 2 is shipped and order 99 does not exist"
+
+
+def test_rejected_token_raises():
+    try:
+        got = order_status("expired", 2)
+    except requests.HTTPError as error:
+        assert "401" in str(error), "expected a 401 error, got %s" % error
+        return
+    assert False, "a rejected token should raise requests.HTTPError, but the function returned %r" % (got,)
+===BUG===
+summary: reads the body without looking at the status code
+runtime: With a rejected token the API answers 401 and {"error": "token expired or malformed"}. That body has no "status" key, so .get() falls back to "not found". The caller is told order 2 does not exist when the real problem is the token. No exception.
+explain: An error response has a JSON body too, so the body alone cannot tell success from failure. Check the status first: handle 404, call raise_for_status() for everything else, then read the status field.
+---find---
+    return resp.json().get("status", "not found")
+---replace---
+    if resp.status_code == 404:
+        return "not found"
+    resp.raise_for_status()
+    return resp.json()["status"]
+===END===

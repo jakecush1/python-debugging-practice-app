@@ -1,0 +1,59 @@
+===META===
+topic: dicts_json
+level: drill
+try: sorted(get_sessions())
+===TITLE===
+Clear out expired sessions
+===TASK===
+drop_expired(sessions, now) should delete the expired sessions from the dict it is given and return how many it removed.
+===SETUP===
+_SESSIONS = {"tok-a": 100, "tok-b": 250, "tok-c": 180, "tok-d": 300, "tok-e": 200}
+
+
+def reset():
+    pass
+
+
+def get_sessions():
+    return {token: {"user": token[-1], "expires": expires} for token, expires in _SESSIONS.items()}
+===CODE===
+def drop_expired(sessions, now):
+    """Delete the expired sessions from the dict, in place.
+
+    A session is expired when its "expires" time is at or before now.
+    Returns the number of sessions removed.
+    """
+    removed = 0
+    for token in sessions:
+        if sessions[token]["expires"] <= now:
+            del sessions[token]
+            removed += 1
+    return removed
+
+
+if __name__ == "__main__":
+    sessions = get_sessions()
+    print("removed:", drop_expired(sessions, 200))
+    print("still signed in:", sorted(sessions))
+===HELPERS===
+get_sessions() -> {"tok-a": {"user": "a", "expires": 100}, ...}
+    A fresh dict of five sessions on every call. They expire at 100, 250, 180, 300 and 200.
+===TESTS===
+def test_removes_the_expired_ones():
+    sessions = get_sessions()
+    assert drop_expired(sessions, 200) == 3, "three sessions expire at or before 200"
+    assert sorted(sessions) == ["tok-b", "tok-d"], "tok-b and tok-d should be left, got %r" % (sorted(sessions),)
+
+
+def test_nothing_expired():
+    sessions = get_sessions()
+    assert drop_expired(sessions, 50) == 0 and len(sessions) == 5, "nothing has expired at time 50"
+===BUG===
+summary: deletes from the dict while looping over it
+runtime: The first session expires at 100, so it is deleted inside the loop. On the next step of the for loop Python notices the dict changed and raises RuntimeError: dictionary changed size during iteration. Only one session has been removed.
+explain: A dict cannot change size while it is being iterated. Loop over a snapshot of the keys instead: for token in list(sessions).
+---find---
+    for token in sessions:
+---replace---
+    for token in list(sessions):
+===END===

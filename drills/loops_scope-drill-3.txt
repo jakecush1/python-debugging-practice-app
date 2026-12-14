@@ -1,0 +1,55 @@
+===META===
+topic: loops_scope
+level: drill
+try: [cut(200) for cut in make_discounts([10, 25, 50])]
+===TITLE===
+One discount function per tier
+===TASK===
+make_discounts([10, 25, 50]) should return three functions that take 10, 25 and 50 percent off a price.
+===SETUP===
+def reset():
+    pass
+===CODE===
+def make_discounts(percents):
+    """Return one function per percent, in order.
+
+    Each function takes a price and returns it reduced by its own percent,
+    rounded to cents: the function for 25 turns 200 into 150.0.
+    """
+    discounts = []
+    for percent in percents:
+        discounts.append(lambda price: round(price * (100 - percent) / 100, 2))
+    return discounts
+
+
+def price_table(price, percents):
+    """Return {percent: discounted price} for one price."""
+    return {percent: cut(price) for percent, cut in zip(percents, make_discounts(percents))}
+
+
+if __name__ == "__main__":
+    print("200 at each tier:", price_table(200, [10, 25, 50]))
+===HELPERS===
+No helpers in this drill.
+    Call make_discounts([10, 25, 50]) and try each returned function on a price.
+===TESTS===
+def test_each_function_has_its_own_percent():
+    small, medium, large = make_discounts([10, 25, 50])
+    assert (small(200), medium(200), large(200)) == (180.0, 150.0, 100.0), "expected 180.0, 150.0 and 100.0, got %r" % ((small(200), medium(200), large(200)),)
+
+
+def test_price_table():
+    assert price_table(80, [0, 50]) == {0: 80.0, 50: 40.0}, "price table is off: %r" % (price_table(80, [0, 50]),)
+
+
+def test_single_tier():
+    assert make_discounts([20])[0](50) == 40.0, "a single tier should work"
+===BUG===
+summary: every lambda looks up percent when it is called, and by then it holds the last value
+runtime: The three lambdas do not store 10, 25 and 50. They all refer to the one variable percent, which is 50 once the loop has finished. Each function therefore takes 50 percent off: price_table(200, [10, 25, 50]) returns {10: 100.0, 25: 100.0, 50: 100.0}. No exception.
+explain: A closure captures the variable, not its value at the time. To freeze the value for each lambda, bind it as a default argument: lambda price, percent=percent: ...
+---find---
+        discounts.append(lambda price: round(price * (100 - percent) / 100, 2))
+---replace---
+        discounts.append(lambda price, percent=percent: round(price * (100 - percent) / 100, 2))
+===END===

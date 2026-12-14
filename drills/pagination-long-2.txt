@@ -1,0 +1,412 @@
+===META===
+topic: pagination
+level: long
+try: list_issues(after=22)
+===TITLE===
+Issue tracker export
+===TASK===
+run_export() should read all 13 issues, their 36 comments and the 8 visible events from the tracker's three paginated endpoints and build the paged export.
+===SETUP===
+MAX_PAGE = 5
+ISSUE_IDS = [2, 3, 5, 8, 9, 11, 14, 15, 18, 21, 22, 25, 27]
+_LABELS = ["bug", "feature", "bug", "docs", "bug", "feature", "bug", "bug", "docs", "feature", "bug", "bug", "feature"]
+_COMMENTS = {2: 7, 5: 2, 8: 12, 9: 1, 14: 5, 21: 6, 27: 3}
+ISSUES = [{"id": i, "title": "Issue %d" % i, "label": label} for i, label in zip(ISSUE_IDS, _LABELS)]
+_KINDS = ["opened", "labelled", "commented", "closed", "opened", "commented", "reopened", "closed", "commented", "closed"]
+EVENTS = [{"n": n + 1, "kind": kind, "issue": ISSUE_IDS[n], "hidden": n in (3, 7)} for n, kind in enumerate(_KINDS)]
+CALLS = {"issues": 0, "comments": 0, "events": 0}
+
+
+def reset():
+    for name in CALLS:
+        CALLS[name] = 0
+
+
+def _count(name):
+    CALLS[name] += 1
+    if CALLS[name] > 200:
+        raise RuntimeError("list_%s called too many times (infinite loop?)" % name)
+
+
+def _check(value, what):
+    if not 1 <= value <= MAX_PAGE:
+        raise ValueError("%s must be between 1 and %d, got %r" % (what, MAX_PAGE, value))
+
+
+def list_issues(after=None, label=None, limit=5):
+    _count("issues")
+    _check(limit, "limit")
+    matching = [issue for issue in ISSUES if label is None or issue["label"] == label]
+    rows = [dict(issue) for issue in matching if after is None or issue["id"] > after]
+    return {"items": rows[:limit], "total": len(matching)}
+
+
+def list_comments(issue_id, page=1, per_page=5):
+    _count("comments")
+    _check(per_page, "per_page")
+    if page < 1:
+        raise ValueError("pages start at 1, got %r" % (page,))
+    count = _COMMENTS.get(issue_id, 0)
+    rows = [{"issue": issue_id, "n": n, "text": "comment %d on issue %d" % (n, issue_id)} for n in range(1, count + 1)]
+    return {"comments": rows[(page - 1) * per_page:page * per_page], "page": page, "pages": max(1, -(-count // per_page))}
+
+
+def list_events(offset=0, limit=4):
+    _count("events")
+    _check(limit, "limit")
+    visible = [{k: v for k, v in event.items() if k != "hidden"} for event in EVENTS[offset:offset + limit] if not event["hidden"]]
+    return {"events": visible, "total": len(EVENTS)}
+===CODE===
+"""Export an issue tracker: issues, their comments and the event log.
+
+Each of the tracker's three endpoints pages in its own way. list_issues
+pages by "after" (the id of the last issue you already have), list_comments
+by page number, and list_events by offset. None of them returns more than
+5 rows per call.
+"""
+
+PAGE_LIMIT = 5
+COMMENTS_PER_PAGE = 10
+EVENT_LIMIT = 4
+EXPORT_ROWS = 6
+
+
+def fetch_issues(label=None, limit=None):
+    """Return the issues, lowest id first.
+
+    list_issues(after=<id>) returns up to PAGE_LIMIT issues whose id is
+    greater than after; the last page is shorter than PAGE_LIMIT, or
+    empty. With label, only issues carrying it. With limit, at most that
+    many issues are returned and no page is fetched that is not needed.
+    """
+    issues = []
+    after = None
+    while limit is None or len(issues) < limit:
+        items = list_issues(after=after, label=label, limit=PAGE_LIMIT)["items"]
+        issues.extend(items)
+        if len(items) < PAGE_LIMIT:
+            break
+        after = items[0]["id"]
+    return issues
+
+
+def issue_ids(issues):
+    """Return the ids of the given issues, in order."""
+    return [issue["id"] for issue in issues]
+
+
+def fetch_comments(ids):
+    """Return {issue id: [its comments, oldest first]} for the given issue ids.
+
+    list_comments(issue_id, page=N, per_page=M) answers
+    {"comments": [...], "page": N, "pages": P}. Pages start at 1 and
+    per_page may be at most 5. An issue without comments has one empty page.
+    """
+    comments = {}
+    page = 1
+    for issue_id in ids:
+        rows = []
+        while True:
+            data = list_comments(issue_id, page=page, per_page=COMMENTS_PER_PAGE)
+            rows.extend(data["comments"])
+            if page >= data["pages"]:
+                break
+            page += 1
+        comments[issue_id] = rows
+    return comments
+
+
+def comment_counts(comments):
+    """Return {issue id: number of comments}."""
+    return {issue_id: len(rows) for issue_id, rows in comments.items()}
+
+
+def busiest_issue(comments):
+    """Return the id of the issue with the most comments, or None if there are no issues.
+
+    A tie goes to the lower id.
+    """
+    if not comments:
+        return None
+    return min(comments, key=lambda issue_id: (-len(comments[issue_id]), issue_id))
+
+
+def silent_issues(comments):
+    """Return the ids of the issues nobody commented on, sorted."""
+    return sorted(issue_id for issue_id, rows in comments.items() if not rows)
+
+
+def fetch_events():
+    """Return every visible event, oldest first.
+
+    list_events(offset=N, limit=M) answers {"events": [...], "total": T}.
+    total counts every stored event, including redacted ones, which are
+    never returned. A page can therefore hold fewer than M events.
+    """
+    events = []
+    offset = 0
+    total = None
+    while total is None or len(events) < total:
+        page = list_events(offset=offset, limit=EVENT_LIMIT)
+        total = page["total"]
+        events.extend(page["events"])
+        offset += EVENT_LIMIT
+    return events
+
+
+def events_by_kind(events):
+    """Return {kind: how many events of that kind}."""
+    counts = {}
+    for event in events:
+        counts[event["kind"]] = counts.get(event["kind"], 0) + 1
+    return counts
+
+
+def events_for(events, issue_id):
+    """Return the kinds of the events that belong to one issue, oldest first."""
+    return [event["kind"] for event in events if event["issue"] == issue_id]
+
+
+def open_issue_ids(issues, events):
+    """Return the ids of issues whose latest "opened", "reopened" or "closed" event is not "closed".
+
+    Issues with no such event count as open.
+    """
+    state = {issue["id"]: "opened" for issue in issues}
+    for event in events:
+        if event["kind"] in ("opened", "reopened", "closed") and event["issue"] in state:
+            state[event["issue"]] = event["kind"]
+    return [issue_id for issue_id in issue_ids(issues) if state[issue_id] != "closed"]
+
+
+def export_summary(issues, comments, events):
+    """Return the export's totals: {"issues": n, "comments": n, "events": n}.
+
+    comments is the total number of comments across all the issues.
+    """
+    return {"issues": len(issues), "comments": len(comments), "events": len(events)}
+
+
+def page_count(rows, per_page):
+    """Return how many pages rows fill at per_page a page (0 for no rows)."""
+    return -(-rows // per_page)
+
+
+def page_of(rows, page, per_page):
+    """Return the rows on a 1-based page; a page past the end is empty."""
+    if page < 1:
+        raise ValueError("pages start at 1")
+    return rows[(page - 1) * per_page:page * per_page]
+
+
+def export_lines(issues, comments):
+    """Return one line per issue, such as "#8 [docs] Issue 8 (12 comments)"."""
+    lines = []
+    for issue in issues:
+        count = len(comments.get(issue["id"], []))
+        lines.append("#%d [%s] %s (%d comments)" % (issue["id"], issue["label"], issue["title"], count))
+    return lines
+
+
+def export_pages(lines, per_page=EXPORT_ROWS):
+    """Split the export lines into pages of per_page lines; the last page may be shorter."""
+    return [page_of(lines, page, per_page) for page in range(1, page_count(len(lines), per_page) + 1)]
+
+
+def label_counts(issues):
+    """Return {label: number of issues}."""
+    counts = {}
+    for issue in issues:
+        counts[issue["label"]] = counts.get(issue["label"], 0) + 1
+    return counts
+
+
+def first_and_last(issues):
+    """Return (lowest id, highest id) of the issues, or None for an empty list."""
+    ids = issue_ids(issues)
+    return (ids[0], ids[-1]) if ids else None
+
+
+def latest_comment(comments, issue_id):
+    """Return the text of an issue's newest comment, or None if it has none."""
+    rows = comments.get(issue_id, [])
+    return rows[-1]["text"] if rows else None
+
+
+def run_export(label=None):
+    """Export the issues (optionally one label only) and return a report dict.
+
+    Keys: summary (see export_summary), pages (the export lines split
+    into pages), busiest and silent (see the functions of those names),
+    labels ({label: count}) and open (ids of the issues still open).
+    """
+    issues = fetch_issues(label=label)
+    comments = fetch_comments(issue_ids(issues))
+    events = fetch_events()
+    return {
+        "summary": export_summary(issues, comments, events),
+        "pages": export_pages(export_lines(issues, comments)),
+        "busiest": busiest_issue(comments),
+        "silent": silent_issues(comments),
+        "labels": label_counts(issues),
+        "open": open_issue_ids(issues, events),
+    }
+
+
+if __name__ == "__main__":
+    issues = fetch_issues()
+    print("issues:", issue_ids(issues), "in", CALLS["issues"], "calls")
+    print("first 7:", issue_ids(fetch_issues(limit=7)))
+    comments = fetch_comments(issue_ids(issues))
+    print("comments per issue:", comment_counts(comments))
+    events = fetch_events()
+    print("events:", [event["n"] for event in events], events_by_kind(events))
+    report = run_export()
+    print("summary:", report["summary"], "| busiest:", report["busiest"], "| open:", report["open"])
+    for number, page in enumerate(report["pages"], 1):
+        print("page", number, page)
+===HELPERS===
+list_issues(after=None, label=None, limit=5) -> {"items": [...], "total": n}
+    Up to limit (1 to 5) issues whose id is greater than after, lowest id first. total is the number of matching
+    issues. An issue looks like {"id": 8, "title": "Issue 8", "label": "docs"}. Ids are not consecutive.
+list_comments(issue_id, page=1, per_page=5) -> {"comments": [...], "page": n, "pages": n}
+    One page of an issue's comments, oldest first. per_page must be 1 to 5 (ValueError otherwise). Pages start at 1;
+    a page past the end is empty. A comment looks like {"issue": 8, "n": 3, "text": "comment 3 on issue 8"}.
+list_events(offset=0, limit=4) -> {"events": [...], "total": 10}
+    Events from stored positions offset to offset + limit - 1, oldest first. Two of the ten stored events are redacted:
+    they are counted in total but never returned, so that page comes back short.
+ISSUES, ISSUE_IDS, EVENTS
+    The tracker's data: 13 issues, their ids, and the 10 stored events (EVENTS shows which are hidden).
+CALLS
+    How many times each endpoint has been called: {"issues": n, "comments": n, "events": n}. More than 200 calls to
+    one endpoint raises RuntimeError.
+===TESTS===
+_COUNTS = {2: 7, 3: 0, 5: 2, 8: 12, 9: 1, 11: 0, 14: 5, 15: 0, 18: 0, 21: 6, 22: 0, 25: 0, 27: 3}
+
+
+def test_fetch_every_issue_once():
+    got = issue_ids(fetch_issues())
+    assert got == ISSUE_IDS, "expected the 13 issues once each, got %d: %r" % (len(got), got[:12])
+    assert CALLS["issues"] == 3, "13 issues at 5 a page should take 3 calls, took %d" % CALLS["issues"]
+
+
+def test_fetch_by_label():
+    assert issue_ids(fetch_issues(label="bug")) == [2, 5, 9, 14, 15, 22, 25], "the seven bug issues are off: %r" % (issue_ids(fetch_issues(label="bug")),)
+    assert fetch_issues(label="nothing-has-this") == [], "a label nothing carries should give []"
+
+
+def test_fetch_with_limit():
+    got = issue_ids(fetch_issues(limit=7))
+    assert got == [2, 3, 5, 8, 9, 11, 14], "limit=7 should give the first seven issues, got %r" % (got,)
+
+
+def test_limit_does_not_fetch_extra_pages():
+    assert issue_ids(fetch_issues(limit=5)) == [2, 3, 5, 8, 9] and CALLS["issues"] == 1, "limit=5 needs exactly one call, made %d" % CALLS["issues"]
+
+
+def test_comments_for_every_issue():
+    comments = fetch_comments(ISSUE_IDS)
+    assert comment_counts(comments) == _COUNTS, "comment counts are off: %r" % (comment_counts(comments),)
+    assert [row["n"] for row in comments[8]] == list(range(1, 13)), "issue 8 should have comments 1 to 12 in order"
+
+
+def test_comments_after_a_long_thread():
+    comments = fetch_comments([8, 5])
+    assert len(comments[8]) == 12 and len(comments[5]) == 2, "issue 5 has 2 comments, got %d" % len(comments[5])
+
+
+def test_fetch_events_stops():
+    events = fetch_events()
+    assert [event["n"] for event in events] == [1, 2, 3, 5, 6, 7, 9, 10], "expected the 8 visible events, got %r" % ([event["n"] for event in events],)
+    assert CALLS["events"] == 3, "10 stored events at 4 a page should take 3 calls, took %d" % CALLS["events"]
+
+
+def test_export_summary_counts_comments():
+    comments = {2: [1, 2, 3], 3: [], 5: [1]}
+    assert export_summary([1, 2, 3], comments, [1, 2]) == {"issues": 3, "comments": 4, "events": 2}, "summary is off: %r" % (export_summary([1, 2, 3], comments, [1, 2]),)
+
+
+def test_small_helpers():
+    assert page_count(13, 6) == 3 and page_count(0, 6) == 0 and page_of(list(range(13)), 3, 6) == [12] and page_of([1], 2, 6) == [], "page helpers are off"
+    assert busiest_issue({2: [1], 8: [1, 2], 9: [1, 2]}) == 8 and busiest_issue({}) is None and silent_issues({3: [], 2: [1], 1: []}) == [1, 3], "busiest or silent is off"
+    events = [{"n": 1, "kind": "opened", "issue": 2}, {"n": 2, "kind": "closed", "issue": 2}, {"n": 3, "kind": "commented", "issue": 3}]
+    assert events_by_kind(events) == {"opened": 1, "closed": 1, "commented": 1} and events_for(events, 2) == ["opened", "closed"], "event helpers are off"
+    assert open_issue_ids([{"id": 2}, {"id": 3}], events) == [3] and first_and_last([]) is None, "open_issue_ids or first_and_last is off"
+
+
+def test_run_export():
+    report = run_export()
+    assert report["summary"] == {"issues": 13, "comments": 36, "events": 8}, "summary is off: %r" % (report["summary"],)
+    assert [len(page) for page in report["pages"]] == [6, 6, 1] and report["pages"][0][3] == "#8 [docs] Issue 8 (12 comments)", "pages are off"
+    assert report["busiest"] == 8 and report["silent"] == [3, 11, 15, 18, 22, 25] and report["labels"] == {"bug": 7, "feature": 4, "docs": 2}, "busiest, silent or labels is off"
+    assert report["open"] == [2, 3, 5, 8, 9, 11, 14, 15, 18, 22, 25, 27], "open issues are off: %r" % (report["open"],)
+
+
+def test_run_export_for_one_label():
+    report = run_export(label="docs")
+    assert report["summary"]["issues"] == 2 and report["pages"] == [["#8 [docs] Issue 8 (12 comments)", "#18 [docs] Issue 18 (0 comments)"]], "docs export is off: %r" % (report["pages"],)
+===REVIEW===
+purpose: An export job for an issue tracker: it reads issues by "after" cursor, comments by page number and events by offset, then builds comment counts, an event summary and export pages of six lines.
+better: Write one small generator per pagination style (after-cursor, page number, offset) and test each at its edges: zero rows, exactly one full page, one row more than a page.
+better: Fetching comments costs at least one call per issue; ask whether the API can return comment counts with the issue list or accept several issue ids at once.
+better: Guard every loop with a maximum number of pages so a server bug cannot keep the job running forever.
+better: Save progress (the last issue id exported) so a failed run can resume instead of starting again.
+===BUG===
+type: pagination
+summary: asks for more comments per page than the API allows
+runtime: COMMENTS_PER_PAGE is 10 but list_comments accepts at most 5. The first call raises ValueError: per_page must be between 1 and 5, got 10, so no comments are fetched at all.
+explain: The module docstring and fetch_comments both state the limit of 5 rows per call. The page size has to respect it.
+---find---
+COMMENTS_PER_PAGE = 10
+---replace---
+COMMENTS_PER_PAGE = 5
+===BUG===
+type: pagination
+summary: uses the first issue on the page as the cursor instead of the last
+runtime: After the first page (ids 2, 3, 5, 8, 9) the code asks for issues after id 2 and gets 3, 5, 8, 9, 11: four it already has and one new one. Every later call moves forward by a single issue. fetch_issues() returns 49 rows with most issues repeated, in 10 calls instead of 3. No exception.
+explain: "after" means "the last id I already have". That is the final item on the page: items[-1]["id"].
+---find---
+        after = items[0]["id"]
+---replace---
+        after = items[-1]["id"]
+===BUG===
+type: pagination
+summary: the limit decides when to stop fetching but the result is never trimmed
+runtime: With limit=7 the loop stops after two pages, when it holds 10 issues, and returns all 10. The docstring says at most limit issues come back.
+explain: Pages arrive five at a time, so the list can overshoot the limit. The result needs a final cut: issues[:limit].
+---find---
+    return issues
+---replace---
+    return issues if limit is None else issues[:limit]
+===BUG===
+type: pagination
+summary: the page counter is not reset for the next issue
+runtime: page is set to 1 once, before the loop over issues. Issue 2 has two pages, so page is still 2 when the loop reaches issue 5. list_comments(5, page=2) is past the end and returns nothing, 2 >= 1 ends the inner loop, and issue 5 is recorded with no comments although it has 2. Issue 8 is then read from page 2 onwards and loses its first five comments. No exception.
+explain: Each issue's comments start again at page 1, so the counter has to be set inside the for loop.
+---find---
+    page = 1
+    for issue_id in ids:
+        rows = []
+---replace---
+    for issue_id in ids:
+        page = 1
+        rows = []
+===BUG===
+type: pagination
+summary: loops until it holds "total" events, which never happens
+runtime: total is 10 but two events are redacted, so only 8 can ever be collected. After the third call every page is empty, len(events) stays at 8, 8 < 10 stays true, and the loop keeps calling until the fake API stops it with RuntimeError: list_events called too many times (infinite loop?).
+explain: total describes stored positions, not returned rows. The loop is done when the offset has passed every position: while offset < total.
+---find---
+    while total is None or len(events) < total:
+---replace---
+    while total is None or offset < total:
+===BUG===
+type: docstring_contract
+summary: counts the issues that have a comment list, not the comments
+runtime: comments is a dict keyed by issue id, so len(comments) is the number of issues in it. For the full export the summary says 13 comments where there are 36. No exception.
+explain: The docstring promises the total number of comments, which is the sum of the lengths of the lists.
+---find---
+    return {"issues": len(issues), "comments": len(comments), "events": len(events)}
+---replace---
+    return {"issues": len(issues), "comments": sum(len(rows) for rows in comments.values()), "events": len(events)}
+===END===

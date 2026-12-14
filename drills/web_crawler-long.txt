@@ -1,0 +1,407 @@
+===META===
+topic: web_crawler
+level: long
+try: fetch(ROOT + "/guide")
+===TITLE===
+Docs site crawler
+===TASK===
+crawl() should visit the docs site breadth-first from the home page, each page once, staying on the site, respecting the page limit and reporting dead links.
+===SETUP===
+ROOT = "https://docs.example.test"
+PAGES = {
+    "/": {"title": "Docs home", "links": ["/guide", "/api", "/blog", "https://status.example.net/", "mailto:docs@example.test"]},
+    "/guide": {"title": "Guide", "links": ["/guide/install", "/guide/config", "/", "/guide#top"]},
+    "/guide/install": {"title": "Install", "links": ["/guide/config", "/downloads", "/guide/"]},
+    "/guide/config": {"title": "Configure", "links": ["/api/auth", "/guide/install"]},
+    "/api": {"title": "API reference", "links": ["/api/auth", "/api/users", "/api/v0", "/api?page=2"]},
+    "/api/auth": {"title": "Auth", "links": ["/api", "/private/drafts"]},
+    "/api/users": {"title": "Users", "links": ["/api/auth", "/api/"]},
+    "/blog": {"title": "Blog", "links": ["/blog/2024-launch", "https://docs.example.test.evil.example/steal"]},
+    "/blog/2024-launch": {"title": "Launch post", "links": ["/", "/downloads"]},
+    "/downloads": {"title": "Downloads", "links": ["/guide/install"]},
+    "/private/drafts": {"title": "Drafts", "links": ["/private/secret"]},
+}
+DISALLOWED = ["/private"]
+FLAKY = {"/blog": 1}
+FETCHED = []
+_tries = {}
+
+
+def reset():
+    FETCHED.clear()
+    _tries.clear()
+
+
+def fetch(url):
+    FETCHED.append(url)
+    if len(FETCHED) > 300:
+        raise RuntimeError("fetch called more than 300 times (infinite loop?)")
+    if not (url == ROOT or url.startswith(ROOT + "/")):
+        raise ValueError("off-site url fetched: %s" % url)
+    path = url[len(ROOT):] or "/"
+    _tries[path] = _tries.get(path, 0) + 1
+    if _tries[path] <= FLAKY.get(path, 0):
+        raise TimeoutError("timed out fetching %s" % url)
+    page = PAGES.get(path)
+    if page is None:
+        return {"status": 404, "title": "", "links": []}
+    return {"status": 200, "title": page["title"], "links": list(page["links"])}
+===CODE===
+"""A small crawler for the docs site.
+
+fetch(url) stands in for an HTTP GET. It returns
+{"status": ..., "title": ..., "links": [...]}, where the links are hrefs
+exactly as they appear in the page: site paths such as "/guide", full
+URLs on other hosts, and things that are not pages at all (mailto:).
+"""
+
+MAX_PAGES = 50
+RETRIES = 2
+
+
+def normalise(href):
+    """Turn an href into the absolute URL the crawler keys pages by.
+
+    The "#fragment" and the "?query" are dropped, a trailing slash is
+    removed (except for the home page) and a site path is joined to ROOT.
+    "/guide#top", "/guide/" and "/guide?page=2" all give ROOT + "/guide".
+    Returns None for an href that is not a page, such as "mailto:...".
+    """
+    if href.startswith(("mailto:", "javascript:", "tel:")):
+        return None
+    url = href.split("#")[0]
+    if url.startswith("/"):
+        url = ROOT + url
+    if not url.startswith("https://"):
+        return None
+    if url.endswith("/") and url != ROOT + "/":
+        url = url.rstrip("/")
+    return url
+
+
+def same_site(url):
+    """True when url is on the docs site: ROOT itself or a path below it.
+
+    "https://docs.example.test.evil.example/x" is a different host and is
+    not on the site.
+    """
+    return url.startswith("https://")
+
+
+def path_of(url):
+    """Return the path part of a site URL: ROOT + "/guide/install" gives "/guide/install"."""
+    return url[len(ROOT):] or "/"
+
+
+def allowed(url):
+    """False for a URL under one of the DISALLOWED path prefixes."""
+    path = path_of(url)
+    return not any(path == prefix or path.startswith(prefix + "/") for prefix in DISALLOWED)
+
+
+def depth_of(url):
+    """Return how many path segments the URL has below the root.
+
+    The home page is 0, ROOT + "/guide" is 1 and ROOT + "/guide/install" is 2.
+    """
+    return url.count("/")
+
+
+def fetch_page(url, retries=RETRIES):
+    """Fetch url and return the page dict.
+
+    A TimeoutError is retried: one first attempt plus up to retries more.
+    If the last attempt times out as well, the TimeoutError is raised.
+    """
+    for attempt in range(retries):
+        try:
+            return fetch(url)
+        except TimeoutError:
+            if attempt == retries - 1:
+                raise
+    raise TimeoutError("no attempts were made for %s" % url)
+
+
+def extract_links(page):
+    """Return the page's links as normalised URLs, in page order.
+
+    Hrefs that are not pages are dropped, and so are repeats.
+    """
+    urls = []
+    for href in page["links"]:
+        url = normalise(href)
+        if url is not None and url not in urls:
+            urls.append(url)
+    return urls
+
+
+def host_of(url):
+    """Return the host of an absolute URL: "https://a.example/x" gives "a.example"."""
+    return url.split("//", 1)[1].split("/", 1)[0]
+
+
+def external_hosts(page):
+    """Return the hosts other than our own that the page links to, sorted."""
+    hosts = set()
+    for url in extract_links(page):
+        if host_of(url) != host_of(ROOT):
+            hosts.add(host_of(url))
+    return sorted(hosts)
+
+
+def crawl(start="/", max_pages=MAX_PAGES):
+    """Crawl the site breadth-first from start.
+
+    Returns {"pages": {url: title}, "dead": [url, ...], "order": [url, ...]}.
+    Pages are visited in the order they were discovered, each at most
+    once. Off-site and disallowed links are never fetched. A page that
+    answers 404 goes into dead. At most max_pages pages are stored.
+    """
+    first = normalise(start)
+    queue = [first]
+    seen = {first}
+    pages = {}
+    dead = []
+    order = []
+    while queue:
+        if len(pages) > max_pages:
+            break
+        url = queue.pop()
+        page = fetch_page(url)
+        if page["status"] == 404:
+            dead.append(url)
+            continue
+        pages[url] = page["title"]
+        order.append(url)
+        for link in extract_links(page):
+            if link in seen:
+                continue
+            if not same_site(link) or not allowed(link):
+                continue
+            seen.add(link)
+            queue.append(link)
+    return {"pages": pages, "dead": dead, "order": order}
+
+
+def site_map(result):
+    """Return {depth: [paths]} for the crawled pages, paths sorted."""
+    levels = {}
+    for url in result["pages"]:
+        levels.setdefault(depth_of(url), []).append(path_of(url))
+    return {depth: sorted(paths) for depth, paths in sorted(levels.items())}
+
+
+def titles_under(result, prefix):
+    """Return the titles of the crawled pages whose path starts with prefix, in crawl order."""
+    return [result["pages"][url] for url in result["order"] if path_of(url).startswith(prefix)]
+
+
+def deepest(result):
+    """Return the paths of the pages at the greatest depth, sorted."""
+    if not result["pages"]:
+        return []
+    most = max(depth_of(url) for url in result["pages"])
+    return sorted(path_of(url) for url in result["pages"] if depth_of(url) == most)
+
+
+def inbound_counts(result):
+    """Return {path: how many crawled pages link to it}, for crawled pages only.
+
+    A page linking to itself is not counted. This fetches each crawled
+    page once more to read its links.
+    """
+    counts = {path_of(url): 0 for url in result["order"]}
+    for url in result["order"]:
+        for link in extract_links(fetch_page(url)):
+            if link != url and link in result["pages"]:
+                counts[path_of(link)] += 1
+    return counts
+
+
+def orphans(result, start="/"):
+    """Return the crawled paths nothing links to, apart from the start page."""
+    counts = inbound_counts(result)
+    return sorted(path for path, count in counts.items() if count == 0 and path != start)
+
+
+def unreached():
+    """Return the paths in PAGES that the last crawl never fetched, sorted."""
+    fetched = {path_of(url) for url in FETCHED}
+    return sorted(path for path in PAGES if path not in fetched)
+
+
+def report(result):
+    """Return the crawl as text lines: a count, then one line per page."""
+    lines = ["%d pages, %d dead links" % (len(result["pages"]), len(result["dead"]))]
+    for url in result["order"]:
+        lines.append("%d %s  %s" % (depth_of(url), path_of(url), result["pages"][url]))
+    return lines
+
+
+def print_report(result):
+    """Print the report lines."""
+    for line in report(result):
+        print(line)
+
+
+if __name__ == "__main__":
+    print("links on the home page:", extract_links(fetch_page(ROOT + "/")))
+    print("same link, four spellings:", {normalise(h) for h in ("/api", "/api/", "/api#top", "/api?page=2")})
+    result = crawl("/")
+    print_report(result)
+    print("dead:", [path_of(url) for url in result["dead"]])
+    print("fetches:", len(FETCHED), "| site map:", site_map(result))
+    print("first three only:", [path_of(url) for url in crawl("/", max_pages=3)["order"]])
+===HELPERS===
+fetch(url) -> {"status": 200 or 404, "title": str, "links": [href, ...]}
+    The fake site. Unknown pages answer 404 with no links. Raises TimeoutError when a page times out
+    (FLAKY says how often each flaky page does that before it answers) and ValueError for a URL that is not on the site.
+ROOT
+    "https://docs.example.test"
+PAGES
+    The site: {path: {"title": ..., "links": [...]}} with eleven pages. The links include other hosts,
+    a mailto:, "#fragment" and "?query" spellings, trailing slashes and one dead link.
+DISALLOWED
+    Path prefixes the crawler must not fetch: ["/private"].
+FETCHED
+    Every URL passed to fetch() so far, in order. Empty it with FETCHED.clear() before a call you want to measure.
+===TESTS===
+_BFS = ["/", "/guide", "/api", "/blog", "/guide/install", "/guide/config", "/api/auth", "/api/users", "/blog/2024-launch", "/downloads"]
+
+
+def test_normalise():
+    got = [normalise(h) for h in ("/guide#top", "/guide/", "/guide?page=2", "/", "mailto:a@b.test")]
+    assert got == [ROOT + "/guide"] * 3 + [ROOT + "/", None], "normalise is off: %r" % (got,)
+
+
+def test_same_site():
+    assert same_site(ROOT + "/guide") and same_site(ROOT), "pages under ROOT are on the site"
+    assert not same_site("https://status.example.net/"), "another host is not on the site"
+    assert not same_site("https://docs.example.test.evil.example/steal"), "a host that only starts like ours is not on the site"
+
+
+def test_depth_of():
+    got = [depth_of(ROOT + p) for p in ("/", "/guide", "/guide/install")]
+    assert got == [0, 1, 2], "depths should be 0, 1, 2, got %r" % (got,)
+
+
+def test_fetch_page_retries():
+    assert fetch_page(ROOT + "/blog", retries=1)["title"] == "Blog", "one retry is enough for /blog"
+    assert len(FETCHED) == 2, "expected the first attempt plus one retry, saw %d fetches" % len(FETCHED)
+
+
+def test_fetch_page_gives_up():
+    FLAKY["/guide"] = 9
+    try:
+        fetch_page(ROOT + "/guide")
+    except TimeoutError:
+        assert len(FETCHED) == 3, "expected 1 attempt + 2 retries, saw %d fetches" % len(FETCHED)
+    else:
+        assert False, "a page that keeps timing out should raise TimeoutError"
+    finally:
+        del FLAKY["/guide"]
+
+
+def test_crawl_order_is_breadth_first():
+    result = crawl("/")
+    got = [path_of(url) for url in result["order"]]
+    assert got == _BFS, "crawl order is off: %r" % (got,)
+
+
+def test_crawl_pages_and_dead_links():
+    result = crawl("/")
+    assert sorted(path_of(u) for u in result["pages"]) == sorted(_BFS), "wrong set of pages: %r" % sorted(path_of(u) for u in result["pages"])
+    assert [path_of(u) for u in result["dead"]] == ["/api/v0"], "dead links should be just /api/v0, got %r" % ([path_of(u) for u in result["dead"]],)
+    assert len(FETCHED) == 12 and len(set(FETCHED)) == 11, "expected 12 fetches of 11 URLs, saw %d of %d" % (len(FETCHED), len(set(FETCHED)))
+    assert unreached() == ["/private/drafts"], "only the disallowed page should be left unfetched, got %r" % (unreached(),)
+
+
+def test_max_pages():
+    result = crawl("/", max_pages=3)
+    assert len(result["pages"]) == 3, "max_pages=3 stored %d pages" % len(result["pages"])
+    assert [path_of(u) for u in result["order"]] == ["/", "/guide", "/api"], "the first three pages are /, /guide, /api"
+
+
+def test_site_map_and_report():
+    result = crawl("/")
+    assert site_map(result) == {0: ["/"], 1: ["/api", "/blog", "/downloads", "/guide"],
+                                2: ["/api/auth", "/api/users", "/blog/2024-launch", "/guide/config", "/guide/install"]}, "site map is off: %r" % (site_map(result),)
+    assert report(result)[:2] == ["10 pages, 1 dead links", "0 /  Docs home"] and deepest(result)[0] == "/api/auth", "report or deepest is off"
+
+
+def test_small_helpers():
+    assert extract_links(PAGES["/guide"]) == [ROOT + "/guide/install", ROOT + "/guide/config", ROOT + "/", ROOT + "/guide"], "extract_links is off"
+    assert allowed(ROOT + "/guide") and not allowed(ROOT + "/private/drafts") and path_of(ROOT) == "/", "allowed or path_of is off"
+    result = {"pages": {ROOT + "/": "Docs home", ROOT + "/guide": "Guide"}, "order": [ROOT + "/", ROOT + "/guide"], "dead": []}
+    assert titles_under(result, "/g") == ["Guide"] and orphans(result) == [], "titles_under or orphans is off"
+    assert external_hosts(PAGES["/blog"]) == ["docs.example.test.evil.example"] and host_of(ROOT + "/x") == "docs.example.test", "host helpers are off"
+===REVIEW===
+purpose: A breadth-first crawler for a docs site: it normalises links, stays on the site, skips disallowed paths, retries timeouts and reports pages, dead links and a site map.
+better: Use urllib.parse (urlsplit, urljoin) for URLs in place of string slicing.
+better: Use collections.deque for the queue; list.pop(0) is O(n).
+better: Record which page linked to each dead URL, and keep crawl state in a small class so it can be paused and resumed.
+===BUG===
+type: web_crawler
+summary: the query string is kept, so one page gets two URLs
+runtime: normalise("/api?page=2") returns ROOT + "/api?page=2", which is not equal to ROOT + "/api". The seen set treats it as a new page, so the crawler fetches it; the fake site has no such path and answers 404, and "/api?page=2" lands in dead next to the real dead link. No exception.
+explain: A crawler recognises a page by its normalised URL. The docstring says the query goes too, so the URL has to be cut at "?" as well as at "#".
+---find---
+    url = href.split("#")[0]
+---replace---
+    url = href.split("#")[0].split("?")[0]
+===BUG===
+type: web_crawler
+summary: every https URL counts as on-site
+runtime: same_site("https://status.example.net/") is True because it only checks the scheme. crawl() queues the status page and the look-alike host, and fetch() raises ValueError: off-site url fetched: https://status.example.net. The crawl stops with a traceback.
+explain: Staying on the site means comparing against ROOT, and with a "/" after it, so that a host which merely starts with our host name does not pass.
+---find---
+    return url.startswith("https://")
+---replace---
+    return url == ROOT or url.startswith(ROOT + "/")
+===BUG===
+type: docstring_contract
+summary: counts every slash in the URL, including the ones in "https://"
+runtime: depth_of(ROOT + "/guide") counts three slashes ("https://" has two) and returns 3 instead of 1. The home page comes out as 3 and "/guide/install" as 4, so site_map() and report() show every depth too high by two or three. No exception.
+explain: Depth is the number of path segments, so count on the path only: split path_of(url) on "/" and count the non-empty parts.
+---find---
+    return url.count("/")
+---replace---
+    return len([part for part in path_of(url).split("/") if part])
+===BUG===
+type: web_crawler
+summary: makes retries attempts in total instead of 1 + retries
+runtime: With retries=1 the loop runs once: the first attempt on /blog times out, attempt == retries - 1 is already true and the TimeoutError is raised with no retry at all. With the default 2, a page that needs two retries fails after one.
+explain: "One first attempt plus up to retries more" is retries + 1 passes through the loop, and the give-up test has to match: attempt == retries.
+---find---
+    for attempt in range(retries):
+        try:
+            return fetch(url)
+        except TimeoutError:
+            if attempt == retries - 1:
+                raise
+---replace---
+    for attempt in range(retries + 1):
+        try:
+            return fetch(url)
+        except TimeoutError:
+            if attempt == retries:
+                raise
+===BUG===
+type: web_crawler
+summary: page limit checked with > so one page too many is stored
+runtime: With max_pages=3 the loop still runs when pages holds 3, because 3 > 3 is False. A fourth page is fetched and stored, and only then does the check stop the loop. crawl("/", max_pages=3) returns 4 pages.
+explain: The limit is reached when len(pages) equals max_pages, so the test is >=.
+---find---
+        if len(pages) > max_pages:
+---replace---
+        if len(pages) >= max_pages:
+===BUG===
+type: web_crawler
+summary: pop() takes the newest URL, so the crawl goes depth-first
+runtime: queue.pop() removes the last item, the link discovered most recently. After the home page the crawler visits /blog, then /blog/2024-launch, then /downloads, and only gets back to /guide at the end. The same ten pages are found, but order is depth-first, and with max_pages=3 the three pages kept are /, /blog and /blog/2024-launch.
+explain: Breadth-first means first in, first out: take from the front with queue.pop(0) (or use collections.deque and popleft()).
+---find---
+        url = queue.pop()
+---replace---
+        url = queue.pop(0)
+===END===

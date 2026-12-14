@@ -1,0 +1,66 @@
+===META===
+topic: dates_times
+level: drill
+try: (TICKETS[1]["closed"] - TICKETS[1]["opened"]).seconds
+===TITLE===
+How long was the ticket open
+===TASK===
+hours_open(opened, closed) should return the full time between two datetimes in hours, also when the ticket stayed open for more than a day.
+===SETUP===
+from datetime import datetime
+
+TICKETS = [
+    {"id": 1, "opened": datetime(2026, 3, 2, 9, 0), "closed": datetime(2026, 3, 2, 15, 30)},
+    {"id": 2, "opened": datetime(2026, 3, 2, 9, 0), "closed": datetime(2026, 3, 4, 10, 0)},
+    {"id": 3, "opened": datetime(2026, 3, 3, 22, 0), "closed": datetime(2026, 3, 4, 1, 0)},
+]
+
+
+def reset():
+    pass
+===CODE===
+def hours_open(opened, closed):
+    """Return how long a ticket was open, in hours, as a float.
+
+    opened and closed are datetimes. A ticket open from Monday 09:00 to
+    Wednesday 10:00 was open for 49.0 hours.
+    """
+    return (closed - opened).seconds / 3600
+
+
+def slowest(tickets):
+    """Return the id of the ticket that was open longest."""
+    return max(tickets, key=lambda ticket: hours_open(ticket["opened"], ticket["closed"]))["id"]
+
+
+if __name__ == "__main__":
+    for ticket in TICKETS:
+        print("ticket", ticket["id"], "open for", hours_open(ticket["opened"], ticket["closed"]), "hours")
+    print("slowest:", slowest(TICKETS))
+===HELPERS===
+TICKETS
+    Three tickets with "opened" and "closed" datetimes. Ticket 1 was open 6.5 hours, ticket 2 for 49 hours
+    (two days and one hour) and ticket 3 for 3 hours across midnight.
+datetime (standard library)
+    Subtracting two datetimes gives a timedelta. It has .days, .seconds and .total_seconds().
+===TESTS===
+def test_same_day_and_across_midnight():
+    assert hours_open(TICKETS[0]["opened"], TICKETS[0]["closed"]) == 6.5 and hours_open(TICKETS[2]["opened"], TICKETS[2]["closed"]) == 3.0, "the short tickets are off"
+
+
+def test_more_than_a_day():
+    got = hours_open(TICKETS[1]["opened"], TICKETS[1]["closed"])
+    assert got == 49.0, "ticket 2 was open for 49.0 hours, got %r" % (got,)
+
+
+def test_slowest():
+    assert slowest(TICKETS) == 2, "ticket 2 was open longest, got %r" % (slowest(TICKETS),)
+===BUG===
+summary: timedelta.seconds leaves out the whole days
+runtime: The difference for ticket 2 is 2 days and 1 hour. .seconds holds only the part that is left after the days are taken out, 3600, so hours_open() returns 1.0 where 49.0 is right. slowest() then picks ticket 1, with its 6.5 hours. No exception.
+explain: A timedelta is stored as days plus seconds. The whole length in seconds is total_seconds().
+---find---
+    return (closed - opened).seconds / 3600
+---replace---
+    return (closed - opened).total_seconds() / 3600
+===END===

@@ -1,0 +1,380 @@
+===META===
+topic: dicts_json
+level: long
+try: metadata_of(get_events()[0])
+===TITLE===
+Billing webhook digest
+===TASK===
+build_digest() should turn the ten webhook events and the customer table into a correct, JSON-ready summary: counts by type, revenue, plans, currencies and unknown senders.
+===SETUP===
+CUSTOMERS = {
+    101: {"name": "Orbit", "email": "ops@orbit.test"},
+    102: {"name": "Pine", "email": "billing@pine.test"},
+    103: {"name": "Quill", "email": "hello@quill.test"},
+    104: {"name": "Rook", "email": "pay@rook.test"},
+    105: {"name": "Sable", "email": "team@sable.test"},
+}
+_PRO = '{"plan": "pro", "seats": 3}'
+_STARTER = '{"plan": "starter"}'
+EVENTS = [
+    {"id": "evt_1", "type": "invoice.paid", "created": 1, "data": {"customer": 101, "amount": 1200, "currency": "usd"}, "metadata": _PRO},
+    {"id": "evt_2", "type": "invoice.paid", "created": 2, "data": {"customer": 102, "amount": 300, "currency": "usd"}, "metadata": _STARTER},
+    {"id": "evt_3", "type": "invoice.failed", "created": 3, "data": {"customer": 103, "amount": 900, "currency": "usd"}, "metadata": ""},
+    {"id": "evt_4", "type": "customer.updated", "created": 4, "data": {"customer": 101}},
+    {"id": "evt_5", "type": "invoice.paid", "created": 5, "data": {"customer": 101, "amount": 1200, "currency": "usd"}, "metadata": _PRO},
+    {"id": "evt_6", "type": "contact.message", "created": 6, "data": {"email": "billing@pine.test", "text": "Please resend the receipt"}},
+    {"id": "evt_7", "type": "contact.message", "created": 7, "data": {"email": "stranger@else.test", "text": "Is this the right address?"}},
+    {"id": "evt_8", "type": "invoice.paid", "created": 8, "data": {"customer": 104, "amount": 4500, "currency": "eur"}, "metadata": '{"plan": "team", "seats": 12}'},
+    {"id": "evt_9", "type": "invoice.failed", "created": 9, "data": {"customer": 102, "amount": 300, "currency": "usd"}, "metadata": _STARTER},
+    {"id": "evt_10", "type": "invoice.paid", "created": 10, "data": {"customer": 102, "amount": 300, "currency": "usd"}, "metadata": _STARTER},
+]
+
+
+def reset():
+    pass
+
+
+def get_events():
+    return [dict(event, data=dict(event["data"])) for event in EVENTS]
+
+
+def get_customers():
+    return {customer_id: dict(customer) for customer_id, customer in CUSTOMERS.items()}
+===CODE===
+"""Summarise a day's billing webhooks.
+
+An event is a dict with id, type, created, data and (sometimes) metadata.
+data depends on the type: invoices carry customer, amount and currency;
+contact messages carry email and text. metadata, when present, is JSON
+text that the sender attached to the invoice. Customers are a dict keyed
+by customer id (an int).
+"""
+import json
+
+
+def events_of(events, kind):
+    """Return the events of one type, in order."""
+    return [event for event in events if event["type"] == kind]
+
+
+def metadata_of(event):
+    """Return an event's metadata as a dict.
+
+    The field arrives as JSON text such as '{"plan": "pro", "seats": 3}'.
+    An event with no metadata, or an empty string, gives {}.
+    """
+    return event.get("metadata") or {}
+
+
+def plan_of(event):
+    """Return the plan named in the event's metadata, or "free" when it names none."""
+    return metadata_of(event).get("plan", "free")
+
+
+def seats_of(event):
+    """Return the number of seats in the event's metadata, or 1 when it is not given."""
+    return metadata_of(event).get("seats", 1)
+
+
+def count_by_type(events):
+    """Return {event type: number of events}."""
+    counts = {}
+    for event in events:
+        counts[event["type"]] = counts.get(event["type"], 0) + 1
+    return counts
+
+
+def top_types(events, n):
+    """Return the n most frequent event types, most frequent first.
+
+    Types with the same count are in alphabetical order.
+    """
+    counts = count_by_type(events)
+    return sorted(counts)[:n]
+
+
+def revenue_by_customer(events, currency="usd"):
+    """Return {customer id: total amount of that customer's paid invoices in one currency}."""
+    totals = {}
+    for event in events_of(events, "invoice.paid"):
+        data = event["data"]
+        if data["currency"] == currency:
+            totals[data["customer"]] = totals.get(data["customer"], 0) + data["amount"]
+    return totals
+
+
+def total_revenue(by_customer):
+    """Return the sum of all the amounts in a revenue_by_customer() result."""
+    return sum(by_customer)
+
+
+def best_customer(by_customer):
+    """Return the id of the customer with the highest total, or None for an empty dict.
+
+    A tie goes to the lower id.
+    """
+    if not by_customer:
+        return None
+    return min(by_customer, key=lambda customer_id: (-by_customer[customer_id], customer_id))
+
+
+def plan_counts(events):
+    """Return {plan: number of paid invoices on that plan}."""
+    counts = {}
+    for event in events_of(events, "invoice.paid"):
+        counts[plan_of(event)] = counts.get(plan_of(event), 0) + 1
+    return counts
+
+
+def seats_sold(events):
+    """Return the total seats across the paid invoices."""
+    return sum(seats_of(event) for event in events_of(events, "invoice.paid"))
+
+
+def name_lines(customers):
+    """Return one "id: name" line per customer, in id order."""
+    lines = []
+    for customer_id, customer in customers:
+        lines.append("%d: %s" % (customer_id, customer["name"]))
+    return sorted(lines)
+
+
+def is_known_email(customers, email):
+    """True when one of the customers has that email address."""
+    return email in customers
+
+
+def unknown_senders(events, customers):
+    """Return the addresses of contact messages that match no customer, in event order."""
+    senders = [event["data"]["email"] for event in events_of(events, "contact.message")]
+    return [email for email in senders if not is_known_email(customers, email)]
+
+
+def quiet_customers(events, customers):
+    """Return the ids of customers that no invoice or update event mentions, sorted."""
+    mentioned = {event["data"]["customer"] for event in events if "customer" in event["data"]}
+    return sorted(customer_id for customer_id in customers if customer_id not in mentioned)
+
+
+def failed_amounts(events):
+    """Return {customer id: [amounts of failed invoices]} with the amounts in event order."""
+    failed = {}
+    for event in events_of(events, "invoice.failed"):
+        failed.setdefault(event["data"]["customer"], []).append(event["data"]["amount"])
+    return failed
+
+
+def events_between(events, first, last):
+    """Return the events whose created value is from first to last, both included."""
+    return [event for event in events if first <= event["created"] <= last]
+
+
+def emails_by_customer(customers):
+    """Return {email address: customer id}, for looking a customer up by address."""
+    return {customer["email"]: customer_id for customer_id, customer in customers.items()}
+
+
+def invoices_per_customer(events):
+    """Return {customer id: number of invoice events, paid or failed}."""
+    counts = {}
+    for event in events:
+        if event["type"].startswith("invoice."):
+            counts[event["data"]["customer"]] = counts.get(event["data"]["customer"], 0) + 1
+    return counts
+
+
+def failure_rate(events):
+    """Return the share of invoice events that failed, as a whole percent (0 when there are none)."""
+    paid, failed = len(events_of(events, "invoice.paid")), len(events_of(events, "invoice.failed"))
+    return round(100 * failed / (paid + failed)) if paid + failed else 0
+
+
+def latest_event(events):
+    """Return the id of the event with the highest created value, or None for no events."""
+    if not events:
+        return None
+    return max(events, key=lambda event: event["created"])["id"]
+
+
+def customer_name(customers, customer_id):
+    """Return a customer's name, or "customer <id>" when the id is not in the table."""
+    return customers.get(customer_id, {}).get("name", "customer %d" % customer_id)
+
+
+def build_digest(events, customers):
+    """Return the day's digest as a dict that json.dumps() accepts.
+
+    Keys: events (count), types ({type: count}), top (the two most
+    frequent types), usd_total, best (name of the customer with the most
+    USD revenue), plans ({plan: count}), currencies (the currencies of
+    the paid invoices as a sorted list) and unknown_senders (addresses).
+    """
+    by_customer = revenue_by_customer(events)
+    best = best_customer(by_customer)
+    return {
+        "events": len(events),
+        "types": count_by_type(events),
+        "top": top_types(events, 2),
+        "usd_total": total_revenue(by_customer),
+        "best": customer_name(customers, best) if best is not None else None,
+        "plans": plan_counts(events),
+        "currencies": {event["data"]["currency"] for event in events_of(events, "invoice.paid")},
+        "unknown_senders": unknown_senders(events, customers),
+    }
+
+
+def to_json(digest):
+    """Return the digest as JSON text with its keys in a fixed order."""
+    return json.dumps(digest, sort_keys=True)
+
+
+def digest_lines(digest):
+    """Return the digest as text lines for the daily email."""
+    lines = ["%d events, most common: %s" % (digest["events"], ", ".join(digest["top"]))]
+    lines.append("USD revenue %.2f, best customer %s" % (digest["usd_total"] / 100, digest["best"]))
+    lines.append("plans: " + ", ".join("%s x%d" % (plan, digest["plans"][plan]) for plan in sorted(digest["plans"])))
+    if digest["unknown_senders"]:
+        lines.append("unknown senders: " + ", ".join(digest["unknown_senders"]))
+    return lines
+
+
+if __name__ == "__main__":
+    events = get_events()
+    customers = get_customers()
+    print("types:", count_by_type(events), "| top two:", top_types(events, 2))
+    by_customer = revenue_by_customer(events)
+    print("USD by customer:", by_customer, "| total:", total_revenue(by_customer))
+    print("unknown senders:", unknown_senders(events, customers), "| quiet:", quiet_customers(events, customers))
+    print("customers:", name_lines(customers))
+    print("plans:", plan_counts(events), "| seats:", seats_sold(events))
+    digest = build_digest(events, customers)
+    print("\n".join(digest_lines(digest)))
+    print(to_json(digest))
+===HELPERS===
+get_events() -> list of events
+    A fresh copy of the ten sample webhook events, for example
+    {"id": "evt_1", "type": "invoice.paid", "created": 1,
+     "data": {"customer": 101, "amount": 1200, "currency": "usd"}, "metadata": '{"plan": "pro", "seats": 3}'}.
+    metadata is JSON text, an empty string, or missing. contact.message events carry data {"email": ..., "text": ...}.
+get_customers() -> {101: {"name": "Orbit", "email": "ops@orbit.test"}, ...}
+    A fresh copy of the customer table: five customers keyed by int id.
+EVENTS, CUSTOMERS
+    The data behind the two helpers. Amounts are in cents.
+===TESTS===
+def test_metadata_is_parsed():
+    events = get_events()
+    assert metadata_of(events[0]) == {"plan": "pro", "seats": 3}, "evt_1's metadata should be a dict, got %r" % (metadata_of(events[0]),)
+    assert metadata_of(events[2]) == {} and metadata_of(events[3]) == {}, "empty or missing metadata should give {}"
+
+
+def test_plans_and_seats():
+    events = get_events()
+    assert plan_of(events[0]) == "pro" and plan_of(events[3]) == "free", "plan_of is off"
+    assert plan_counts(events) == {"pro": 2, "starter": 2, "team": 1} and seats_sold(events) == 20, "plan counts or seats are off"
+
+
+def test_top_types_by_frequency():
+    events = get_events()
+    assert top_types(events, 2) == ["invoice.paid", "contact.message"], "the two most frequent types are off: %r" % (top_types(events, 2),)
+    assert top_types(events, 4) == ["invoice.paid", "contact.message", "invoice.failed", "customer.updated"], "the full ranking is off"
+
+
+def test_total_revenue_adds_the_amounts():
+    by_customer = revenue_by_customer(get_events())
+    assert by_customer == {101: 2400, 102: 600}, "USD revenue by customer is off: %r" % (by_customer,)
+    assert total_revenue(by_customer) == 3000 and total_revenue({}) == 0, "the total should be 3000, got %r" % (total_revenue(by_customer),)
+
+
+def test_name_lines():
+    assert name_lines(get_customers()) == ["101: Orbit", "102: Pine", "103: Quill", "104: Rook", "105: Sable"], "name lines are off"
+
+
+def test_known_email_looks_at_the_addresses():
+    customers = get_customers()
+    assert is_known_email(customers, "billing@pine.test"), "billing@pine.test belongs to customer 102"
+    assert not is_known_email(customers, "stranger@else.test"), "nobody has stranger@else.test"
+    assert unknown_senders(get_events(), customers) == ["stranger@else.test"], "unknown senders are off: %r" % (unknown_senders(get_events(), customers),)
+
+
+def test_digest_is_json_ready():
+    digest = build_digest(get_events(), get_customers())
+    assert digest["currencies"] == ["eur", "usd"], "currencies should be a sorted list, got %r" % (digest["currencies"],)
+    assert json.loads(to_json(digest)) == digest, "the digest should survive a round trip through JSON"
+
+
+def test_digest_values():
+    digest = build_digest(get_events(), get_customers())
+    assert digest["events"] == 10 and digest["types"] == {"invoice.paid": 5, "invoice.failed": 2, "customer.updated": 1, "contact.message": 2}, "counts are off: %r" % (digest,)
+    assert digest["usd_total"] == 3000 and digest["best"] == "Orbit" and digest["plans"] == {"pro": 2, "starter": 2, "team": 1}, "revenue, best or plans are off: %r" % (digest,)
+    assert digest_lines(digest)[:2] == ["10 events, most common: invoice.paid, contact.message", "USD revenue 30.00, best customer Orbit"], "digest lines are off: %r" % (digest_lines(digest),)
+
+
+def test_small_helpers():
+    events, customers = get_events(), get_customers()
+    assert quiet_customers(events, customers) == [105] and failed_amounts(events) == {103: [900], 102: [300]}, "quiet_customers or failed_amounts is off"
+    assert latest_event(events) == "evt_10" and latest_event([]) is None and best_customer({}) is None, "latest_event or best_customer is off"
+    assert customer_name(customers, 104) == "Rook" and customer_name(customers, 999) == "customer 999", "customer_name is off"
+    assert revenue_by_customer(events, currency="eur") == {104: 4500}, "EUR revenue is off"
+    assert [e["id"] for e in events_between(events, 3, 5)] == ["evt_3", "evt_4", "evt_5"] and emails_by_customer(customers)["pay@rook.test"] == 104, "events_between or emails_by_customer is off"
+    assert invoices_per_customer(events) == {101: 2, 102: 3, 103: 1, 104: 1} and failure_rate(events) == 29 and failure_rate([]) == 0, "invoices_per_customer or failure_rate is off"
+===REVIEW===
+purpose: A reporting module for billing webhooks: it parses each event's JSON metadata, counts events by type, totals paid invoices per customer, matches contact messages to known customers and assembles a digest that can be sent as JSON or as text lines.
+better: Parse and validate each event once into a typed record (for example a dataclass per event type) so that the rest of the code does not index raw nested dicts or re-parse metadata on every call.
+better: Index the customers by email once, in a second dict, so that looking up a sender is a single lookup and the code says which key it is matching on.
+better: Webhooks are delivered at least once: de-duplicate by event id before counting, or a retried delivery inflates every number.
+better: Keep currencies apart everywhere; a single "total" over mixed currencies is easy to produce by accident.
+===BUG===
+type: dicts_json
+summary: returns the metadata as JSON text instead of parsing it
+runtime: metadata arrives as the string '{"plan": "pro", "seats": 3}' and is returned unchanged. plan_of() then calls .get on a str and raises AttributeError: 'str' object has no attribute 'get'.
+explain: A JSON document inside a string field is still just a string until json.loads() is called on it. Parse it, with "{}" standing in for an empty or missing field.
+---find---
+    return event.get("metadata") or {}
+---replace---
+    return json.loads(event.get("metadata") or "{}")
+===BUG===
+type: dicts_json
+summary: sorts the types alphabetically, not by their counts
+runtime: sorted(counts) sorts the dict's keys by name. top_types(events, 2) returns ["contact.message", "customer.updated"], and the type that occurs five times, invoice.paid, does not appear at all. No exception.
+explain: Sorting a dict sorts its keys. To rank by the values, give sorted() a key that looks the count up: highest count first, then the name for ties.
+---find---
+    return sorted(counts)[:n]
+---replace---
+    return sorted(counts, key=lambda kind: (-counts[kind], kind))[:n]
+===BUG===
+type: dicts_json
+summary: sums the dict's keys, not its values
+runtime: Iterating a dict yields its keys, so sum(by_customer) adds the customer ids: 101 + 102 = 203. The digest reports a USD total of 203 cents where the real total is 3000. No exception.
+explain: The amounts are the values. sum(by_customer.values()) adds those.
+---find---
+    return sum(by_customer)
+---replace---
+    return sum(by_customer.values())
+===BUG===
+type: dicts_json
+summary: loops over the dict without .items()
+runtime: "for customer_id, customer in customers" iterates the keys only, then tries to unpack each key into two names. The first key is the int 101, so Python raises TypeError: cannot unpack non-iterable int object.
+explain: A for loop over a dict gives keys. To get each key together with its value, loop over customers.items().
+---find---
+    for customer_id, customer in customers:
+---replace---
+    for customer_id, customer in customers.items():
+===BUG===
+type: dicts_json
+summary: "in" on a dict tests the keys, but emails are in the values
+runtime: customers is keyed by customer id, so "billing@pine.test" in customers asks whether that string is one of the ids. It never is: is_known_email() returns False for every address and unknown_senders() lists Pine's own billing address as unknown. No exception.
+explain: Membership on a dict looks at keys only. The emails live inside the values, so the test has to look there: any(customer["email"] == email for customer in customers.values()).
+---find---
+    return email in customers
+---replace---
+    return any(customer["email"] == email for customer in customers.values())
+===BUG===
+type: dicts_json
+summary: puts a set into a dict that is meant for json.dumps()
+runtime: The braces build a set of currencies. A set is not a list, so digest["currencies"] is {"usd", "eur"} in no particular order, and to_json() raises TypeError: Object of type set is not JSON serializable.
+explain: JSON has arrays but no sets. The docstring asks for a sorted list, and sorted() of the set gives exactly that.
+---find---
+        "currencies": {event["data"]["currency"] for event in events_of(events, "invoice.paid")},
+---replace---
+        "currencies": sorted({event["data"]["currency"] for event in events_of(events, "invoice.paid")}),
+===END===

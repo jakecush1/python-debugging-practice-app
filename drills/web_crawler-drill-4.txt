@@ -1,0 +1,63 @@
+===META===
+topic: web_crawler
+level: drill
+try: HREF.findall(HTML)
+===TITLE===
+Pull the links out of a page
+===TASK===
+extract_links(html) should return every link target on the page, whether the attribute is written with double or single quotes.
+===SETUP===
+HTML = """<nav><a href="/guide">Guide</a> <a href='/api'>API</a></nav>
+<p>See <a class="ext" href="https://status.example.net/">status</a> or the <a href='/faq#billing'>billing FAQ</a>.</p>
+<a href="/contact">Contact</a>"""
+
+
+def reset():
+    pass
+===CODE===
+import re
+
+HREF = re.compile(r'href="([^"]+)"')
+
+
+def extract_links(html):
+    """Return every link target in the HTML, in page order.
+
+    Attribute values may use double or single quotes: href="/guide" or href='/guide'.
+    """
+    return HREF.findall(html)
+
+
+def internal_links(html):
+    """Return the links that stay on this site (they start with "/")."""
+    return [link for link in extract_links(html) if link.startswith("/")]
+
+
+if __name__ == "__main__":
+    print("links:", extract_links(HTML))
+===HELPERS===
+HTML
+    A sample page with five links. Two of them, '/api' and '/faq#billing', are written with single quotes.
+re (standard library)
+    HREF.findall(text) returns the text captured by the pattern's group for every match.
+===TESTS===
+def test_finds_all_five_links():
+    got = extract_links(HTML)
+    assert got == ["/guide", "/api", "https://status.example.net/", "/faq#billing", "/contact"], "expected five links, got %r" % (got,)
+
+
+def test_internal_links():
+    assert internal_links(HTML) == ["/guide", "/api", "/faq#billing", "/contact"], "internal links are off: %r" % (internal_links(HTML),)
+
+
+def test_double_quotes_only():
+    assert extract_links('<a href="/x">x</a>') == ["/x"], "a double-quoted link should still be found"
+===BUG===
+summary: the pattern only matches double-quoted attributes
+runtime: The pattern requires a double quote after href=. The two links written as href='/api' and href='/faq#billing' do not match, so extract_links(HTML) returns three of the five links and the crawler never visits /api or the FAQ. No exception.
+explain: HTML allows either quote character. The pattern has to accept both, for example with character classes: href=["']([^"']+)["'].
+---find---
+HREF = re.compile(r'href="([^"]+)"')
+---replace---
+HREF = re.compile(r'''href=["']([^"']+)["']''')
+===END===

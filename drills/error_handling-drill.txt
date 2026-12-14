@@ -1,0 +1,92 @@
+===META===
+topic: error_handling
+level: drill
+try: save(RECORDS[1])
+===TITLE===
+Save a list of records
+===TASK===
+save_all(records) should return how many records were actually saved, not counting the ones the API rejected.
+===SETUP===
+RECORDS = [
+    {"id": 1, "name": "alpha"},
+    {"name": "no id"},
+    {"id": 3, "name": "gamma"},
+    {"id": None, "name": "null id"},
+    {"id": 5, "name": "epsilon"},
+]
+STORED = []
+_calls = {"save": 0}
+
+
+def reset():
+    STORED.clear()
+    _calls["save"] = 0
+
+
+def save(record):
+    _calls["save"] += 1
+    if _calls["save"] > 200:
+        raise RuntimeError("save called too many times (infinite loop?)")
+    if record.get("id") is None:
+        raise ValueError("record rejected: it has no id")
+    STORED.append(dict(record))
+    return {"ok": True}
+===CODE===
+def save_all(records):
+    """Save each record with save(record) and return how many were saved.
+
+    save() raises ValueError for a record the API rejects. A rejected
+    record is skipped and is not counted.
+    """
+    saved = 0
+    for record in records:
+        try:
+            save(record)
+        except ValueError:
+            pass
+        saved += 1
+    return saved
+
+
+if __name__ == "__main__":
+    print("saved", save_all(RECORDS), "of", len(RECORDS))
+    print("stored on the server:", len(STORED))
+===HELPERS===
+save(record) -> {"ok": True}
+    Stores one record on the fake server. Raises ValueError if the record has no "id" or its id is None.
+RECORDS
+    Five sample records. Two of them have no usable id.
+STORED
+    What the fake server has stored so far. Print it after a run.
+===TESTS===
+def test_counts_only_saved_records():
+    got = save_all(RECORDS)
+    assert got == 3, "3 of the 5 records are valid, but save_all returned %d" % got
+
+
+def test_count_matches_the_server():
+    got = save_all(RECORDS)
+    assert got == len(STORED), "returned %d but the server stored %d" % (got, len(STORED))
+
+
+def test_all_rejected():
+    assert save_all([{"name": "x"}, {"name": "y"}]) == 0, "nothing was saved, so the count should be 0"
+
+
+def test_all_valid():
+    assert save_all([{"id": 1}, {"id": 2}]) == 2, "both records are valid"
+===BUG===
+summary: counts a record even when saving it failed
+runtime: save() raises ValueError for the two records without an id. The except swallows it, and saved += 1 runs anyway because it sits after the try block. The function reports 5 saved while the server stored 3. No exception.
+explain: The increment has to happen only when save() succeeds, so it belongs inside the try, right after the call. After the try block it runs on both paths.
+---find---
+            save(record)
+        except ValueError:
+            pass
+        saved += 1
+---replace---
+            save(record)
+            saved += 1
+        except ValueError:
+            pass
+===END===

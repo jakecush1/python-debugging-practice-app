@@ -1,0 +1,58 @@
+===META===
+topic: boundaries
+level: drill
+try: len(READINGS) - 3
+===TITLE===
+Moving average of readings
+===TASK===
+moving_averages(values, size) should return one average for every run of size consecutive values: five averages for the seven sample readings and a window of 3.
+===SETUP===
+READINGS = [10, 20, 30, 40, 50, 60, 70]
+
+
+def reset():
+    pass
+===CODE===
+def moving_averages(values, size):
+    """Return the average of every run of size consecutive values, in order.
+
+    Seven values and a size of 3 give five averages. Fewer values than size give [].
+    """
+    averages = []
+    for start in range(len(values) - size):
+        window = values[start:start + size]
+        averages.append(sum(window) / size)
+    return averages
+
+
+def latest_average(values, size):
+    """Return the average of the last size values, or None when there are too few."""
+    averages = moving_averages(values, size)
+    return averages[-1] if averages else None
+
+
+if __name__ == "__main__":
+    print("averages:", moving_averages(READINGS, 3), "| latest:", latest_average(READINGS, 3))
+===HELPERS===
+READINGS
+    Sample input: [10, 20, 30, 40, 50, 60, 70]. With a window of 3 the averages are 20, 30, 40, 50 and 60.
+===TESTS===
+def test_every_window():
+    assert moving_averages(READINGS, 3) == [20.0, 30.0, 40.0, 50.0, 60.0], "expected five averages, got %r" % (moving_averages(READINGS, 3),)
+
+
+def test_latest_average_uses_the_last_values():
+    assert latest_average(READINGS, 3) == 60.0, "the last three readings average 60.0, got %r" % (latest_average(READINGS, 3),)
+
+
+def test_window_as_long_as_the_list():
+    assert moving_averages([4, 6], 2) == [5.0] and moving_averages([4], 2) == [] and latest_average([4], 2) is None, "the exact-fit or too-short case is off"
+===BUG===
+summary: the range stops one short, so the last window is never averaged
+runtime: With 7 values and a size of 3, range(7 - 3) yields the starts 0 to 3, which is four windows. The fifth, 50, 60, 70, is left out. moving_averages(READINGS, 3) returns [20.0, 30.0, 40.0, 50.0] and latest_average() reports 50.0, an average that does not include the newest reading. No exception.
+explain: The last window starts at index len(values) - size, and range() excludes its end. The end has to be one higher: range(len(values) - size + 1).
+---find---
+    for start in range(len(values) - size):
+---replace---
+    for start in range(len(values) - size + 1):
+===END===

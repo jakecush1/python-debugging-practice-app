@@ -1,0 +1,74 @@
+===META===
+topic: pagination
+level: drill
+try: get_comments(1)
+===TITLE===
+Visible comments on a thread
+===TASK===
+fetch_comments() should return the ids of all 12 visible comments, even though deleted comments make some pages come back short.
+===SETUP===
+HIDDEN = {3, 4}
+TOTAL = 14
+CALLS = {"n": 0}
+
+
+def reset():
+    CALLS["n"] = 0
+
+
+def get_comments(page):
+    CALLS["n"] += 1
+    if CALLS["n"] > 50:
+        raise RuntimeError("get_comments called more than 50 times (infinite loop?)")
+    if page < 1:
+        raise ValueError("pages start at 1")
+    first = (page - 1) * 5 + 1
+    ids = [n for n in range(first, min(first + 5, TOTAL + 1)) if n not in HIDDEN]
+    return {"comments": [{"id": n, "text": "comment %d" % n} for n in ids], "has_more": first + 5 <= TOTAL}
+===CODE===
+def fetch_comments():
+    """Return the ids of every visible comment, in order.
+
+    get_comments(page) returns {"comments": [...], "has_more": True or False}.
+    Deleted comments are left out, so a page can hold fewer than 5 comments
+    and still not be the last one.
+    """
+    ids = []
+    page = 1
+    while True:
+        data = get_comments(page)
+        ids.extend(comment["id"] for comment in data["comments"])
+        if len(data["comments"]) < 5:
+            break
+        page += 1
+    return ids
+
+
+if __name__ == "__main__":
+    print("visible comments:", fetch_comments())
+===HELPERS===
+get_comments(page) -> {"comments": [{"id": 1, "text": "comment 1"}, ...], "has_more": True or False}
+    Fake comments API, 5 stored comments per page, pages from 1. Deleted comments are skipped, so a page can
+    return fewer than 5. has_more says whether another page exists.
+HIDDEN, TOTAL
+    The ids of the two deleted comments ({3, 4}) and the number of stored comments (14).
+CALLS
+    {"n": how many times get_comments has been called}.
+===TESTS===
+def test_all_visible_comments():
+    got = fetch_comments()
+    assert got == [1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "expected the 12 visible comments, got %r" % (got,)
+
+
+def test_reads_three_pages():
+    fetch_comments()
+    assert CALLS["n"] == 3, "14 stored comments at 5 a page are 3 pages, but %d were read" % CALLS["n"]
+===BUG===
+summary: stops at the first short page instead of using has_more
+runtime: Page 1 holds comments 1, 2 and 5 because 3 and 4 are deleted. Three is fewer than 5, so the loop breaks after one call and the function returns [1, 2, 5]. Nine comments are missing. No exception.
+explain: A short page only proves that some rows were filtered out. The API says whether more pages exist in has_more, and that is what the loop should test.
+---find---
+        if len(data["comments"]) < 5:
+---replace---
+        if not data["has_more"]:
+===END===

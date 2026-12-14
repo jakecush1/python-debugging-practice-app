@@ -1,0 +1,190 @@
+===META===
+topic: web_crawler
+level: file
+try: check(ROOT + "/about")
+===TITLE===
+Broken-link checker
+===TASK===
+find_broken() should check every web link on the shop's pages once, internal and external, and report the three that fail without being stopped by a slow page or a phone link.
+===SETUP===
+ROOT = "https://shop.example.test"
+SITE = {
+    "/": ["/products", "/about", "https://partner.example.net/deal", "mailto:hello@shop.example.test"],
+    "/products": ["/products/lamp", "/products/mug", "/", "https://cdn.example.net/catalogue.pdf"],
+    "/products/lamp": ["/products", "/returns", "tel:+15550100"],
+    "/products/mug": ["/products", "/old-offer"],
+    "/about": ["/", "/team", "https://partner.example.net/gone"],
+    "/team": ["/about"],
+    "/returns": [],
+}
+EXTERNAL = {"https://partner.example.net/deal": 200, "https://partner.example.net/gone": 404, "https://cdn.example.net/catalogue.pdf": 200}
+SLOW = {ROOT + "/team"}
+CHECKED = []
+
+
+def reset():
+    CHECKED.clear()
+
+
+def check(url):
+    CHECKED.append(url)
+    if len(CHECKED) > 200:
+        raise RuntimeError("check called more than 200 times (infinite loop?)")
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("cannot check %r: not an http(s) URL" % (url,))
+    if url in SLOW:
+        raise TimeoutError("timed out checking %s" % url)
+    if url in EXTERNAL:
+        return {"status": EXTERNAL[url], "links": ["https://partner.example.net/elsewhere"]}
+    path = url[len(ROOT):] or "/"
+    if url.startswith(ROOT) and path in SITE:
+        return {"status": 200, "links": list(SITE[path])}
+    return {"status": 404, "links": []}
+===CODE===
+"""Find the broken links on the shop's site.
+
+check(url) stands in for an HTTP request. It returns {"status": ..., "links": [...]},
+where links are the hrefs on that page as written: site paths ("/about"),
+full URLs on other sites, and mailto: or tel: links. It raises TimeoutError
+for a page that does not answer.
+"""
+
+
+def absolute(href):
+    """Return the absolute URL for an href, or None for a link that is not a web page.
+
+    mailto: and tel: links are not web pages. A site path is joined to ROOT.
+    """
+    if href.startswith("mailto:"):
+        return None
+    return ROOT + href if href.startswith("/") else href
+
+
+def is_internal(url):
+    """True when the URL is on the shop's own site."""
+    return url == ROOT or url.startswith(ROOT + "/")
+
+
+def outcome_of(url, pages):
+    """Check one URL and return "ok", the status as text ("404") or "timeout".
+
+    A status of 400 or more is a failure. A check that times out is
+    reported as "timeout", not raised. When an internal page loads, its
+    links are stored in pages[url] so that it can be crawled.
+    """
+    result = check(url)
+    if result["status"] >= 400:
+        return str(result["status"])
+    if is_internal(url):
+        pages[url] = result["links"]
+    return "ok"
+
+
+def find_broken(start="/"):
+    """Crawl from start and return the problems as sorted (page, href, problem) triples.
+
+    Every web link on every internal page is checked, each URL once.
+    Internal pages are crawled further. External pages are checked too,
+    but their own links are not followed.
+    """
+    first = ROOT + start
+    pages = {}
+    outcomes = {first: outcome_of(first, pages)}
+    queue = [first]
+    problems = []
+    while queue:
+        page = queue.pop(0)
+        for href in pages.get(page, []):
+            url = absolute(href)
+            if url is None or not is_internal(url):
+                continue
+            if url not in outcomes:
+                outcomes[url] = outcome_of(url, pages)
+                if url in pages:
+                    queue.append(url)
+            if outcomes[url] != "ok":
+                problems.append((page[len(ROOT):] or "/", href, outcomes[url]))
+    return sorted(problems)
+
+
+def problem_counts(problems):
+    """Return {problem: how many links have it}."""
+    counts = {}
+    for _, _, problem in problems:
+        counts[problem] = counts.get(problem, 0) + 1
+    return counts
+
+
+if __name__ == "__main__":
+    problems = find_broken()
+    for page, href, problem in problems:
+        print("%-14s %-36s %s" % (page, href, problem))
+    print(problem_counts(problems), "| URLs checked:", len(CHECKED))
+===HELPERS===
+check(url) -> {"status": 200 or 404, "links": [hrefs]}
+    The fake web. Raises TimeoutError for the one slow page (/team) and ValueError for anything that is not an
+    http(s) URL, such as "tel:+15550100".
+ROOT, SITE
+    "https://shop.example.test" and its pages: {path: [hrefs on that page]}. /old-offer is linked but does not exist.
+EXTERNAL
+    Three pages on other sites and their status. https://partner.example.net/gone answers 404.
+CHECKED
+    Every URL passed to check() so far, in order.
+===TESTS===
+_EXPECTED = [("/about", "/team", "timeout"), ("/about", "https://partner.example.net/gone", "404"), ("/products/mug", "/old-offer", "404")]
+
+
+def test_absolute_skips_non_web_links():
+    assert absolute("/about") == ROOT + "/about" and absolute("https://x.example.net/") == "https://x.example.net/", "web links are off"
+    assert absolute("mailto:a@b.test") is None and absolute("tel:+15550100") is None, "mailto: and tel: links should give None"
+
+
+def test_a_timeout_is_an_outcome():
+    assert outcome_of(ROOT + "/team", {}) == "timeout", "a page that times out should be reported as 'timeout'"
+    assert outcome_of(ROOT + "/old-offer", {}) == "404" and outcome_of(ROOT + "/returns", {}) == "ok", "404 or ok outcomes are off"
+
+
+def test_finds_all_three_problems():
+    got = find_broken()
+    assert got == _EXPECTED, "expected the dead internal link, the dead external link and the timeout, got %r" % (got,)
+
+
+def test_each_url_checked_once():
+    find_broken()
+    assert len(CHECKED) == len(set(CHECKED)) == 11, "11 different URLs should be checked once each, got %d checks of %d URLs" % (len(CHECKED), len(set(CHECKED)))
+    assert "https://partner.example.net/elsewhere" not in CHECKED, "links found on external pages must not be followed"
+
+
+def test_problem_counts():
+    assert problem_counts(_EXPECTED) == {"timeout": 1, "404": 2}, "problem counts are off"
+===BUG===
+type: web_crawler
+summary: tel: links are treated as web pages
+runtime: Only "mailto:" is filtered out. The href "tel:+15550100" on the lamp page is returned unchanged and passed to check(), which raises ValueError: cannot check 'tel:+15550100': not an http(s) URL. The crawl stops there.
+explain: The docstring names both schemes. startswith() accepts a tuple, so both can be tested at once: href.startswith(("mailto:", "tel:")).
+---find---
+    if href.startswith("mailto:"):
+---replace---
+    if href.startswith(("mailto:", "tel:")):
+===BUG===
+type: error_handling
+summary: a page that times out raises instead of being reported
+runtime: check() raises TimeoutError for /team, and nothing in outcome_of() catches it. The exception travels up through find_broken() and ends the whole crawl with a traceback, so no problems are reported at all.
+explain: The docstring says a timeout is an outcome, "timeout", not an error for the caller. The call to check() needs a try/except TimeoutError that returns it.
+---find---
+    result = check(url)
+---replace---
+    try:
+        result = check(url)
+    except TimeoutError:
+        return "timeout"
+===BUG===
+type: web_crawler
+summary: external links are skipped instead of checked
+runtime: The condition jumps past every link that is not on the shop's own site, so no external URL is ever checked. The dead link to https://partner.example.net/gone is missing from the result: two problems are reported where there are three. No exception.
+explain: External pages should not be crawled, but they still have to be checked. Only links that are not web pages at all (None) are skipped here; outcome_of() already avoids storing an external page's links.
+---find---
+            if url is None or not is_internal(url):
+---replace---
+            if url is None:
+===END===

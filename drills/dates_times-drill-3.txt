@@ -1,0 +1,71 @@
+===META===
+topic: dates_times
+level: drill
+try: datetime.combine(date(2026, 3, 3), datetime.min.time())
+===TITLE===
+Orders in a date range
+===TASK===
+orders_between(orders, first_day, last_day) should include the orders placed on the last day, whatever the time of day.
+===SETUP===
+from datetime import date, datetime
+
+ORDERS = [
+    {"id": "o-1", "placed": datetime(2026, 3, 1, 8, 15)},
+    {"id": "o-2", "placed": datetime(2026, 3, 2, 0, 0)},
+    {"id": "o-3", "placed": datetime(2026, 3, 2, 17, 40)},
+    {"id": "o-4", "placed": datetime(2026, 3, 3, 9, 5)},
+    {"id": "o-5", "placed": datetime(2026, 3, 3, 23, 59)},
+    {"id": "o-6", "placed": datetime(2026, 3, 4, 0, 30)},
+]
+
+
+def reset():
+    pass
+===CODE===
+from datetime import datetime
+
+
+def orders_between(orders, first_day, last_day):
+    """Return the ids of the orders placed from first_day to last_day, both days included.
+
+    The two days are dates; "placed" is a datetime, and any time on last_day counts.
+    """
+    start = datetime.combine(first_day, datetime.min.time())
+    end = datetime.combine(last_day, datetime.min.time())
+    return [order["id"] for order in orders if start <= order["placed"] <= end]
+
+
+def orders_on(orders, day):
+    """Return the ids of the orders placed on one day."""
+    return orders_between(orders, day, day)
+
+
+if __name__ == "__main__":
+    print("2 to 3 March:", orders_between(ORDERS, date(2026, 3, 2), date(2026, 3, 3)), "| on 3 March:", orders_on(ORDERS, date(2026, 3, 3)))
+===HELPERS===
+ORDERS
+    Six orders with a "placed" datetime: one on 1 March, two on 2 March (one of them at exactly 00:00),
+    two on 3 March (09:05 and 23:59) and one on 4 March at 00:30.
+date, datetime (standard library, already imported in the setup)
+    datetime.combine(day, time) builds a datetime; datetime.min.time() is 00:00 and datetime.max.time() is 23:59:59.999999.
+===TESTS===
+def test_last_day_is_included():
+    got = orders_between(ORDERS, date(2026, 3, 2), date(2026, 3, 3))
+    assert got == ["o-2", "o-3", "o-4", "o-5"], "orders on 2 and 3 March are o-2 to o-5, got %r" % (got,)
+
+
+def test_single_day():
+    assert orders_on(ORDERS, date(2026, 3, 3)) == ["o-4", "o-5"], "3 March has o-4 and o-5, got %r" % (orders_on(ORDERS, date(2026, 3, 3)),)
+
+
+def test_day_with_no_orders():
+    assert orders_on(ORDERS, date(2026, 3, 9)) == [], "no orders were placed on 9 March"
+===BUG===
+summary: the range ends at midnight at the start of the last day
+runtime: end is built with the earliest time of day, so it is 3 March 00:00. The orders placed at 09:05 and 23:59 on 3 March are later than that and are left out: the range 2 to 3 March returns only o-2 and o-3, and orders_on(3 March) returns []. No exception.
+explain: A date range that includes its last day has to reach the end of that day. Combine last_day with the latest time, or compare dates: order["placed"].date() <= last_day.
+---find---
+    end = datetime.combine(last_day, datetime.min.time())
+---replace---
+    end = datetime.combine(last_day, datetime.max.time())
+===END===

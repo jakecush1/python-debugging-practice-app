@@ -1,0 +1,145 @@
+===META===
+topic: error_handling
+level: file
+try: deliver(EVENTS[4])
+===TITLE===
+Webhook replay
+===TASK===
+replay_all(events) should report which events were delivered, which timed out after three attempts, and which were invalid.
+===SETUP===
+EVENTS = [
+    {"id": "e1", "payload": {"order": 1}},
+    {"id": "e2", "payload": {"order": 2}},
+    {"id": "e3", "payload": {"order": 3}},
+    {"id": "e4", "payload": {"order": 4}},
+    {"id": "e5", "payload": None},
+    {"id": "e6", "payload": {"order": 6}},
+]
+TIMEOUTS = {"e2": 2, "e4": 99}
+ATTEMPTS = {}
+DELIVERED = []
+
+
+def reset():
+    ATTEMPTS.clear()
+    DELIVERED.clear()
+
+
+def deliver(event):
+    n = ATTEMPTS.get(event["id"], 0) + 1
+    ATTEMPTS[event["id"]] = n
+    if sum(ATTEMPTS.values()) > 200:
+        raise RuntimeError("deliver called too many times (infinite loop?)")
+    if event.get("payload") is None:
+        raise ValueError("event %s has no payload" % event["id"])
+    if n <= TIMEOUTS.get(event["id"], 0):
+        raise TimeoutError("endpoint timed out on %s" % event["id"])
+    DELIVERED.append(event["id"])
+    return {"status": 200}
+===CODE===
+"""Replay stored webhook events to the customer's endpoint."""
+
+MAX_ATTEMPTS = 3
+
+
+def deliver_with_retry(event, attempts=MAX_ATTEMPTS):
+    """Deliver one event, retrying when the endpoint times out.
+
+    Calls deliver(event) up to attempts times. Returns True as soon as a
+    call succeeds. If every attempt times out, raises TimeoutError.
+    A ValueError (a bad event) is never retried: it propagates at once.
+    """
+    for attempt in range(attempts):
+        try:
+            deliver(event)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def replay_all(events):
+    """Deliver every event and return a report.
+
+    The report is {"delivered": [...], "timed_out": [...], "invalid": [...]},
+    each a list of event ids. One event failing never stops the others.
+    """
+    report = {"delivered": [], "timed_out": [], "invalid": []}
+    for event in events:
+        try:
+            deliver_with_retry(event)
+            report["delivered"].append(event["id"])
+        except TimeoutError:
+            report["timed_out"].append(event["id"])
+        except ValueError:
+            report["invalid"].append(event["id"])
+    return report
+
+
+def summary_line(report):
+    """Return a one-line summary such as "4 delivered, 1 timed out, 1 invalid"."""
+    return "%d delivered, %d timed out, %d invalid" % (
+        len(report["delivered"]), len(report["timed_out"]), len(report["invalid"]))
+
+
+if __name__ == "__main__":
+    report = replay_all(EVENTS)
+    print(summary_line(report))
+    print("report:", report)
+    print("attempts per event:", ATTEMPTS)
+    print("reached the endpoint:", DELIVERED)
+===HELPERS===
+deliver(event) -> {"status": 200}
+    Fake customer endpoint. Raises TimeoutError when the endpoint times out, and ValueError when the event
+    has no payload. Every call is counted, whether it succeeds or not.
+EVENTS
+    Six events, "e1" to "e6", each {"id": str, "payload": dict or None}. e5 has no payload.
+TIMEOUTS
+    {"e2": 2, "e4": 99}: how many times the endpoint times out for that event before it answers.
+ATTEMPTS, DELIVERED
+    How many times deliver() was called per event id, and the ids that really reached the endpoint.
+===TESTS===
+def test_success_after_two_timeouts():
+    assert deliver_with_retry(EVENTS[1]) is True and ATTEMPTS["e2"] == 3, "e2 should succeed on its third attempt"
+
+
+def test_gives_up_with_timeout_error():
+    try:
+        deliver_with_retry(EVENTS[3])
+    except TimeoutError:
+        assert ATTEMPTS["e4"] == 3, "expected exactly 3 attempts, made %d" % ATTEMPTS["e4"]
+        return
+    assert False, "an endpoint that always times out should raise TimeoutError"
+
+
+def test_bad_event_is_not_retried():
+    try:
+        deliver_with_retry(EVENTS[4])
+    except ValueError:
+        assert ATTEMPTS["e5"] == 1, "a bad event should be tried once, not %d times" % ATTEMPTS["e5"]
+        return
+    except TimeoutError:
+        pass
+    assert False, "a bad event should raise ValueError straight away"
+
+
+def test_report():
+    got = replay_all(EVENTS)
+    assert got == {"delivered": ["e1", "e2", "e3", "e6"], "timed_out": ["e4"], "invalid": ["e5"]}, "the report is off: %r" % (got,)
+===BUG===
+summary: except Exception also swallows the ValueError
+runtime: e5 has no payload, so deliver() raises ValueError. except Exception catches it like a timeout and the loop tries twice more: ATTEMPTS["e5"] is 3 and the ValueError never reaches the caller.
+explain: Only a timeout is worth retrying. Catching Exception hides every other failure too; the handler should name TimeoutError so that ValueError propagates.
+---find---
+        except Exception:
+---replace---
+        except TimeoutError:
+===BUG===
+summary: returns False instead of raising after the last attempt
+runtime: e4 times out on all three attempts, the loop ends and the function returns False. replay_all ignores the return value, sees no exception and lists e4 under "delivered", so the summary says 6 delivered although only 4 events reached the endpoint.
+explain: The docstring promises TimeoutError when every attempt fails. A False that nobody checks turns a failure into a silent success.
+---find---
+    return False
+---replace---
+    raise TimeoutError("%s: all %d attempts timed out" % (event["id"], attempts))
+===END===

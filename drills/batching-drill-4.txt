@@ -1,0 +1,84 @@
+===META===
+topic: batching
+level: drill
+try: send(["m1", "m3"])
+===TITLE===
+Resend what failed
+===TASK===
+deliver(messages) should get every message delivered exactly once, resending only the ones the API reports as failed.
+===SETUP===
+MESSAGES = ["m%d" % n for n in range(1, 10)]
+DELIVERED = []
+_state = {"flaky": set(), "calls": 0}
+
+
+def reset():
+    DELIVERED.clear()
+    _state["flaky"] = {"m3", "m7"}
+    _state["calls"] = 0
+
+
+def send(batch):
+    _state["calls"] += 1
+    if _state["calls"] > 100:
+        raise RuntimeError("send called more than 100 times (infinite loop?)")
+    if not batch or len(batch) > 4:
+        raise ValueError("send takes 1 to 4 messages, got %d" % len(batch))
+    failed = [message for message in batch if message in _state["flaky"]]
+    _state["flaky"] -= set(failed)
+    DELIVERED.extend(message for message in batch if message not in failed)
+    return {"failed": failed}
+
+
+reset()
+===CODE===
+def deliver(messages, size=4):
+    """Deliver every message exactly once, in batches of at most size.
+
+    send(batch) returns {"failed": [...]} listing the messages from that
+    batch it could not deliver. Those are sent again until none fail;
+    messages that were delivered must not be sent a second time.
+    """
+    for start in range(0, len(messages), size):
+        batch = messages[start:start + size]
+        while batch:
+            if not send(batch)["failed"]:
+                break
+    return len(messages)
+
+
+if __name__ == "__main__":
+    deliver(MESSAGES)
+    print("delivered:", DELIVERED)
+    print("twice or more:", sorted({m for m in DELIVERED if DELIVERED.count(m) > 1}))
+===HELPERS===
+send(batch) -> {"failed": [...]}
+    Fake delivery API for 1 to 4 messages. Messages that fail are listed in "failed" and are NOT delivered;
+    the others are delivered. m3 and m7 each fail the first time they are sent and work on the next try.
+MESSAGES
+    Nine sample messages, "m1" to "m9".
+DELIVERED
+    Every message the API has delivered, in order. A message sent twice appears twice.
+===TESTS===
+def test_each_message_delivered_once():
+    deliver(MESSAGES)
+    assert sorted(DELIVERED) == sorted(MESSAGES), "every message should be delivered exactly once, got %r" % (DELIVERED,)
+
+
+def test_only_failures_are_resent():
+    deliver(["m1", "m2", "m3", "m4"])
+    assert DELIVERED == ["m1", "m2", "m4", "m3"], "m3 alone should be retried, got %r" % (DELIVERED,)
+
+
+def test_no_failures():
+    assert deliver(["m1", "m2"]) == 2 and DELIVERED == ["m1", "m2"], "a batch with no failures is sent once"
+===BUG===
+summary: a failure makes the whole batch go out again
+runtime: The first batch is m1 to m4 and m3 fails. m1, m2 and m4 are delivered, the loop goes round with the same batch, and all four are sent again. DELIVERED ends up as m1, m2, m4, m1, m2, m3, m4: three messages arrive twice. The same happens in the batch with m7. No exception.
+explain: Only the failures need another attempt. The next round's batch should be what send() reported as failed: batch = send(batch)["failed"].
+---find---
+            if not send(batch)["failed"]:
+                break
+---replace---
+            batch = send(batch)["failed"]
+===END===

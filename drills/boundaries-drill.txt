@@ -1,0 +1,57 @@
+===META===
+topic: boundaries
+level: drill
+try: find_index(IDS, 61)
+===TITLE===
+Binary search for an id
+===TASK===
+find_index(sorted_ids, target) should return the position of any id that is in the sorted list, including the last one, and -1 for an id that is not.
+===SETUP===
+IDS = [3, 8, 15, 23, 42, 61]
+
+
+def reset():
+    pass
+===CODE===
+def find_index(sorted_ids, target):
+    """Return the position of target in the sorted list, or -1 if it is not there."""
+    low = 0
+    high = len(sorted_ids) - 1
+    while low < high:
+        middle = (low + high) // 2
+        if sorted_ids[middle] == target:
+            return middle
+        if sorted_ids[middle] < target:
+            low = middle + 1
+        else:
+            high = middle - 1
+    return -1
+
+
+if __name__ == "__main__":
+    print("positions:", {target: find_index(IDS, target) for target in IDS})
+    print("missing id 9:", find_index(IDS, 9))
+===HELPERS===
+IDS
+    A sorted sample list: [3, 8, 15, 23, 42, 61].
+===TESTS===
+def test_finds_every_id():
+    got = [find_index(IDS, target) for target in IDS]
+    assert got == [0, 1, 2, 3, 4, 5], "every id should be found at its own position, got %r" % (got,)
+
+
+def test_missing_ids():
+    assert find_index(IDS, 9) == -1 and find_index(IDS, 100) == -1 and find_index(IDS, 1) == -1, "ids that are not in the list should give -1"
+
+
+def test_single_item_and_empty():
+    assert find_index([7], 7) == 0 and find_index([], 7) == -1, "a one-item list should find its item; an empty list finds nothing"
+===BUG===
+summary: the loop stops while one candidate is still unchecked
+runtime: The search narrows the range until low and high are equal, which means one position is left to look at. "while low < high" is false at that point, so the loop ends without testing it. find_index(IDS, 61) returns -1 although 61 is at position 5, and so do the lookups for 8 and 23. A one-item list never finds its item. No exception.
+explain: low and high are both inclusive bounds, so low == high is still a range of one item. The loop has to run for it: while low <= high.
+---find---
+    while low < high:
+---replace---
+    while low <= high:
+===END===

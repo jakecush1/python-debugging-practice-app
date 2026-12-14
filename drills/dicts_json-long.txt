@@ -1,0 +1,370 @@
+===META===
+topic: dicts_json
+level: long
+try: get_users()["data"]["users"][3]
+===TITLE===
+Customer account sync
+===TASK===
+build_report() should combine the users and invoices responses into one summary per customer, coping with the optional fields in the JSON.
+===SETUP===
+import copy
+
+USERS_RESPONSE = {"status": "ok", "data": {"users": [
+    {"id": 1, "name": "Ada Byron", "email": "ada@example.test",
+     "profile": {"plan": "pro", "address": {"city": "Leeds", "country": "GB"}, "tags": ["beta", "vip"]},
+     "settings": {"newsletter": True}},
+    {"id": 2, "name": "Bo Chen", "email": None,
+     "profile": {"plan": "free", "address": {"city": "York", "country": "GB"}, "tags": []},
+     "settings": {}},
+    {"id": 3, "name": "Cy Diaz", "email": "cy@example.test",
+     "profile": {"plan": "pro", "tags": ["vip"]},
+     "settings": {"newsletter": False}},
+    {"id": 4, "name": "Di Evans", "email": "di@example.test",
+     "settings": {"newsletter": True}},
+    {"id": 5, "name": "Ed Fox", "email": "ED@Example.test",
+     "profile": {"plan": "team", "address": {"city": "Leeds", "country": "GB"}, "tags": ["beta"]},
+     "settings": {"newsletter": True}},
+]}, "meta": {"total": 5, "page": 1}}
+INVOICES_RESPONSE = {"status": "ok", "data": {"invoices": [
+    {"id": "inv-1", "user_id": 1, "lines": [{"desc": "Pro plan", "amount": 30}, {"desc": "Seats", "amount": 12}], "paid": True},
+    {"id": "inv-2", "user_id": 1, "lines": [{"desc": "Pro plan", "amount": 30}], "paid": False},
+    {"id": "inv-3", "user_id": 3, "lines": [{"desc": "Pro plan", "amount": 30}], "paid": True},
+    {"id": "inv-4", "user_id": 5, "lines": [], "paid": True},
+    {"id": "inv-5", "user_id": 5, "lines": [{"desc": "Team plan", "amount": 90}, {"desc": "Support", "amount": 25}], "paid": True},
+    {"id": "inv-6", "user_id": 9, "lines": [{"desc": "Orphan", "amount": 5}], "paid": True},
+]}}
+PLAN_PRICES = {"free": 0, "pro": 30, "team": 90}
+
+
+def reset():
+    pass
+
+
+def get_users():
+    return copy.deepcopy(USERS_RESPONSE)
+
+
+def get_invoices():
+    return copy.deepcopy(INVOICES_RESPONSE)
+===CODE===
+"""Sync customer accounts and billing from the accounts API.
+
+Reads the users and invoices responses, which are nested JSON with several
+optional fields, and builds one summary record per customer.
+"""
+
+
+def load_users():
+    """Return the list of user dicts.
+
+    get_users() returns {"status": ..., "data": {"users": [...]}, "meta": {...}}.
+    """
+    response = get_users()
+    return response["data"]["users"]
+
+
+def load_invoices():
+    """Return the list of invoice dicts.
+
+    get_invoices() returns {"status": ..., "data": {"invoices": [...]}}.
+    """
+    response = get_invoices()
+    return response["data"]
+
+
+def index_by_id(records):
+    """Return a dict mapping each record's "id" to the record."""
+    return {record["id"]: record for record in records}
+
+
+def find_user(users, user_id):
+    """Return the user with that id, or None when there is no such user."""
+    return index_by_id(users).get(user_id)
+
+
+def initials(user):
+    """Return the initials of the user's name, for example "AB"."""
+    return "".join(part[0].upper() for part in user["name"].split())
+
+
+def plan_of(user):
+    """Return the user's plan name.
+
+    The plan lives at user["profile"]["plan"]. A user with no profile, or
+    a profile with no plan, is on the "free" plan.
+    """
+    return user["profile"].get("plan", "free")
+
+
+def city_of(user):
+    """Return the user's city, or None when no address is on file."""
+    return user.get("profile", {}).get("address", {}).get("city")
+
+
+def wants_newsletter(user):
+    """True only when the user has switched the newsletter on.
+
+    The flag is user["settings"]["newsletter"]. If it is missing, the user
+    has not opted in.
+    """
+    return user.get("settings", {}).get("newsletter", True)
+
+
+def emails(users):
+    """Return the lower-cased email of every user that has one.
+
+    Some users have "email": None. They are skipped.
+    """
+    return [user["email"].lower() for user in users if "email" in user]
+
+
+def tags_of(user):
+    """Return the user's tags as a list, [] when there are none."""
+    return list(user.get("profile", {}).get("tags", []))
+
+
+def has_tag(user, tag):
+    """True when the user carries that tag."""
+    return tag in tags_of(user)
+
+
+def tag_counts(users):
+    """Return a dict mapping each tag to the number of users that carry it."""
+    counts = {}
+    for user in users:
+        for tag in tags_of(user):
+            counts[tag] = counts.get(tag, 0) + 1
+    return counts
+
+
+def invoice_total(invoice):
+    """Return the sum of the amounts of the invoice's lines."""
+    return sum(line["amount"] for line in invoice["lines"])
+
+
+def paid_by_user(invoices):
+    """Return a dict mapping user id to the total of that user's paid invoices.
+
+    Unpaid invoices are ignored.
+    """
+    totals = {}
+    for invoice in invoices:
+        if invoice["paid"]:
+            totals[invoice["id"]] = totals.get(invoice["id"], 0) + invoice_total(invoice)
+    return totals
+
+
+def unpaid_invoices(invoices):
+    """Return (invoice id, total) pairs for the invoices not yet paid.
+
+    The pairs are in the order the invoices arrive in.
+    """
+    unpaid = []
+    for invoice in invoices:
+        if not invoice["paid"]:
+            unpaid.append((invoice["id"], invoice_total(invoice)))
+    return unpaid
+
+
+def users_by_city(users):
+    """Return a dict mapping city to the list of user names living there.
+
+    Users with no city are listed under "unknown".
+    """
+    by_city = {}
+    for user in users:
+        by_city.setdefault(city_of(user) or "unknown", []).append(user["name"])
+    return by_city
+
+
+def top_city(users):
+    """Return the city with the most users (the first one listed on a tie)."""
+    by_city = users_by_city(users)
+    return max(by_city, key=lambda city: len(city))
+
+
+def merge_settings(defaults, overrides):
+    """Return a new dict: defaults updated with overrides.
+
+    Neither argument is changed.
+    """
+    merged = dict(defaults)
+    merged.update(overrides)
+    return merged
+
+
+def monthly_price(user):
+    """Return what the user's plan costs per month, from PLAN_PRICES."""
+    return PLAN_PRICES[plan_of(user)]
+
+
+def account_summary(user, paid):
+    """Return the summary record for one user.
+
+    paid is the dict from paid_by_user(). A user with no paid invoices
+    has paid 0.
+    """
+    return {
+        "id": user["id"],
+        "name": user["name"],
+        "initials": initials(user),
+        "plan": plan_of(user),
+        "city": city_of(user),
+        "newsletter": wants_newsletter(user),
+        "paid": paid.get(user["id"], 0),
+        "monthly": monthly_price(user),
+    }
+
+
+def orphan_invoices(users, invoices):
+    """Return the ids of invoices whose user_id matches no user."""
+    known = index_by_id(users)
+    return [invoice["id"] for invoice in invoices if invoice["user_id"] not in known]
+
+
+def build_report():
+    """Return the full sync report as a dict."""
+    users = load_users()
+    invoices = load_invoices()
+    paid = paid_by_user(invoices)
+    return {
+        "accounts": [account_summary(user, paid) for user in users],
+        "newsletter": [user["name"] for user in users if wants_newsletter(user)],
+        "emails": emails(users),
+        "tags": tag_counts(users),
+        "vips": [user["name"] for user in users if has_tag(user, "vip")],
+        "top_city": top_city(users),
+        "orphans": orphan_invoices(users, invoices),
+        "unpaid": unpaid_invoices(invoices),
+    }
+
+
+if __name__ == "__main__":
+    users = load_users()
+    print("users:", len(users), "| by city:", users_by_city(users))
+    print("top city:", top_city(users))
+    print("newsletter:", [user["name"] for user in users if wants_newsletter(user)])
+    print("tags:", tag_counts(users))
+    report = build_report()
+    print("paid:", {account["name"]: account["paid"] for account in report["accounts"]})
+    print("plans:", [account["plan"] for account in report["accounts"]])
+    print("emails:", report["emails"])
+    print("orphans:", report["orphans"], "| unpaid:", report["unpaid"])
+===HELPERS===
+get_users() -> {"status": "ok", "data": {"users": [...]}, "meta": {"total": 5, "page": 1}}
+    Five users. A full one looks like
+    {"id": 1, "name": "Ada Byron", "email": "ada@example.test",
+     "profile": {"plan": "pro", "address": {"city": "Leeds", "country": "GB"}, "tags": ["beta", "vip"]},
+     "settings": {"newsletter": True}}
+    Not every user has every field: look at users 2, 3 and 4 (get_users()["data"]["users"][3]).
+get_invoices() -> {"status": "ok", "data": {"invoices": [...]}}
+    Six invoices, each {"id": "inv-1", "user_id": 1, "lines": [{"desc": ..., "amount": 30}], "paid": True}.
+USERS_RESPONSE, INVOICES_RESPONSE
+    The two raw responses as the server stores them.
+PLAN_PRICES
+    {"free": 0, "pro": 30, "team": 90}
+===TESTS===
+def _users():
+    return USERS_RESPONSE["data"]["users"]
+
+
+def test_load_invoices_returns_the_list():
+    invoices = load_invoices()
+    assert isinstance(invoices, list) and len(invoices) == 6 and invoices[0]["id"] == "inv-1", "load_invoices should return the six invoice dicts, got a %s" % type(invoices).__name__
+
+
+def test_plan_of():
+    users = index_by_id(_users())
+    assert plan_of(users[1]) == "pro" and plan_of(users[5]) == "team", "the plans of users 1 and 5 are off"
+    assert plan_of(users[4]) == "free", "a user with no profile is on the free plan"
+
+
+def test_newsletter_is_opt_in():
+    got = [u["name"] for u in _users() if wants_newsletter(u)]
+    assert got == ["Ada Byron", "Di Evans", "Ed Fox"], "only users who switched it on should be listed, got %r" % (got,)
+
+
+def test_paid_by_user():
+    got = paid_by_user(INVOICES_RESPONSE["data"]["invoices"])
+    assert got == {1: 42, 3: 30, 5: 115, 9: 5}, "paid totals per user id are off: %r" % (got,)
+
+
+def test_emails():
+    got = emails(_users())
+    assert got == ["ada@example.test", "cy@example.test", "di@example.test", "ed@example.test"], "emails are off: %r" % (got,)
+
+
+def test_top_city():
+    assert top_city(_users()) == "Leeds", "Leeds has the most users, got %r" % (top_city(_users()),)
+
+
+def test_report():
+    report = build_report()
+    assert [a["paid"] for a in report["accounts"]] == [42, 0, 30, 0, 115], "paid amounts in the report are off"
+    assert report["orphans"] == ["inv-6"] and report["tags"] == {"beta": 2, "vip": 2} and report["vips"] == ["Ada Byron", "Cy Diaz"] and report["unpaid"] == [("inv-2", 30)], "orphans, tags, vips or unpaid are off"
+
+
+def test_small_helpers():
+    defaults = {"newsletter": False, "theme": "light"}
+    assert merge_settings(defaults, {"theme": "dark"}) == {"newsletter": False, "theme": "dark"} and defaults["theme"] == "light", "merge_settings is off"
+    assert find_user(_users(), 99) is None and initials(_users()[0]) == "AB" and city_of(_users()[3]) is None, "find_user, initials or city_of is off"
+===REVIEW===
+purpose: A reporting script: it reads the users and invoices API responses and builds one account summary per customer, tolerating optional and null fields.
+better: Validate and normalise each record once at the edge (one parse_user function) so the rest of the code never has to guess which keys exist.
+better: Use small typed records (a dataclass or TypedDict) in place of raw nested dicts.
+better: Report invoices that match no user instead of dropping them silently.
+===BUG===
+type: dicts_json
+summary: returns the envelope one level too shallow
+runtime: load_invoices returns {"invoices": [...]}, a dict, instead of the list inside it. Iterating a dict yields its keys, so the first "invoice" is the string "invoices" and invoice["paid"] raises TypeError: string indices must be integers.
+explain: The list sits at response["data"]["invoices"]. load_users reads the matching level correctly; load_invoices stops at "data".
+---find---
+    return response["data"]
+---replace---
+    return response["data"]["invoices"]
+===BUG===
+type: dicts_json
+summary: indexes the optional profile key
+runtime: User 4 (Di Evans) has no "profile" key at all, so user["profile"] raises KeyError: 'profile' before .get is ever reached. The .get only covers a profile that exists but has no plan.
+explain: Both levels are optional, so both need .get: user.get("profile", {}).get("plan", "free").
+---find---
+    return user["profile"].get("plan", "free")
+---replace---
+    return user.get("profile", {}).get("plan", "free")
+===BUG===
+type: dicts_json
+summary: .get default of True hides a missing flag
+runtime: Bo Chen's settings are {}, so .get("newsletter", True) returns the default True and Bo lands on the newsletter list without ever opting in. No exception.
+explain: The default is what a missing key means. The docstring says missing means not opted in, so the default has to be False.
+---find---
+    return user.get("settings", {}).get("newsletter", True)
+---replace---
+    return user.get("settings", {}).get("newsletter", False)
+===BUG===
+type: types
+summary: tests for the key, not for a None value
+runtime: Bo Chen has "email": None. The key is present, so "email" in user is True, and None.lower() raises AttributeError: 'NoneType' object has no attribute 'lower'.
+explain: "in" only says the key exists. The value can still be None, so the filter has to test the value: if user.get("email").
+---find---
+    return [user["email"].lower() for user in users if "email" in user]
+---replace---
+    return [user["email"].lower() for user in users if user.get("email")]
+===BUG===
+type: dicts_json
+summary: totals are keyed by invoice id instead of user id
+runtime: The dict comes out as {"inv-1": 42, "inv-3": 30, "inv-4": 0, "inv-5": 115, "inv-6": 5}. account_summary looks up paid.get(user["id"], 0) with ids 1 to 5, finds nothing, and every customer shows 0 paid. No exception.
+explain: invoice["id"] is the invoice's own id. The docstring asks for totals per user, which is invoice["user_id"].
+---find---
+            totals[invoice["id"]] = totals.get(invoice["id"], 0) + invoice_total(invoice)
+---replace---
+            totals[invoice["user_id"]] = totals.get(invoice["user_id"], 0) + invoice_total(invoice)
+===BUG===
+type: dicts_json
+summary: measures the key's length, not the list behind it
+runtime: max() iterates the dict's keys, and len(city) is the length of the city's name. "unknown" has 7 letters, more than "Leeds" or "York", so top_city returns "unknown" although Leeds has as many users and comes first.
+explain: The key function gets a key. The number of users is the length of the value: len(by_city[city]).
+---find---
+    return max(by_city, key=lambda city: len(city))
+---replace---
+    return max(by_city, key=lambda city: len(by_city[city]))
+===END===

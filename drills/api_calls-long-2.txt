@@ -1,0 +1,435 @@
+===META===
+topic: api_calls
+level: long
+try: requests.get(BASE + "/tracking/TRK-1002", headers=auth_headers(TOKEN)).json()
+===TITLE===
+Shipping API client
+===TASK===
+The client should list, create, update, cancel, track and label shipments through the carrier's REST API, and dispatch_report() should summarise the day.
+===SETUP===
+import mockhttp
+
+TOKEN = "ship-t0ken"
+BASE = "https://ship.example.test/api"
+SHIPMENTS = {}
+LABELS = {}
+_next = {"id": 1}
+_SEED = [("Ada Byron", "Leeds", 2.5, "packed", False), ("Bo Chen", "York", 0.4, "sent", True), ("Cy Diaz", "Leeds", 12.0, "delivered", False),
+         ("Di Evans", "Hull", 1.1, "packed", True), ("Ed Fox", "York", 7.25, "sent", False), ("Flo Grey", "Leeds", 3.0, "packed", False)]
+_BLANK = {"recipient": "", "city": "", "weight_kg": 0.0, "status": "packed", "express": False}
+_TRAIL = {"packed": ["label created"], "sent": ["label created", "picked up", "in transit"],
+          "delivered": ["label created", "picked up", "in transit", "delivered"], "cancelled": ["label created", "cancelled"]}
+
+
+def _add(recipient, city, weight_kg, status="packed", express=False):
+    id_ = _next["id"]
+    _next["id"] += 1
+    SHIPMENTS[id_] = {"id": id_, "tracking": "TRK-%d" % (1000 + id_), "recipient": recipient, "city": city,
+                      "weight_kg": weight_kg, "status": status, "express": express}
+    return SHIPMENTS[id_]
+
+
+def reset():
+    SHIPMENTS.clear()
+    LABELS.clear()
+    _next["id"] = 1
+    for row in _SEED:
+        _add(*row)
+
+
+def _server(request):
+    if request.headers.get("Authorization") != "Bearer " + TOKEN:
+        return 401, {"error": "missing or malformed bearer token"}
+    parts = [p for p in request.path.split("/") if p][1:]
+    method, body = request.method, request.json
+    if parts == ["shipments"]:
+        if method == "GET":
+            status = request.query.get("status")
+            return {"shipments": [dict(s) for s in SHIPMENTS.values() if status is None or s["status"] == status]}
+        if method == "POST":
+            if not isinstance(body, dict):
+                return 422, {"error": "expected a JSON object"}
+            for field in ("recipient", "city", "weight_kg"):
+                if field not in body:
+                    return 422, {"error": "%s is required" % field}
+            return 201, dict(_add(body["recipient"], body["city"], body["weight_kg"], express=bool(body.get("express", False))))
+        return 405, {"error": "method not allowed on the collection"}
+    if len(parts) >= 2 and parts[0] == "shipments":
+        if not parts[1].isdigit() or int(parts[1]) not in SHIPMENTS:
+            return 404, {"error": "no such shipment"}
+        shipment = SHIPMENTS[int(parts[1])]
+        if parts[2:] == ["label"] and method == "POST":
+            key = request.headers.get("Idempotency-Key")
+            if not key:
+                return 400, {"error": "the Idempotency-Key header is required"}
+            if shipment["status"] == "cancelled":
+                return 409, {"error": "a cancelled shipment cannot be labelled"}
+            LABELS.setdefault(key, "https://labels.example.test/%s-%d.pdf" % (shipment["tracking"], len(LABELS) + 1))
+            return 201, {"label_url": LABELS[key]}
+        if len(parts) == 2:
+            if method == "GET":
+                return dict(shipment)
+            if method in ("PUT", "PATCH"):
+                if not isinstance(body, dict):
+                    return 422, {"error": "expected a JSON object"}
+                if body.get("status") == "cancelled" and shipment["status"] == "delivered":
+                    return 409, {"error": "a delivered shipment cannot be cancelled"}
+                changes = {k: v for k, v in body.items() if k in _BLANK}
+                if method == "PUT":
+                    shipment.update(_BLANK)
+                shipment.update(changes)
+                return dict(shipment)
+            if method == "DELETE":
+                del SHIPMENTS[shipment["id"]]
+                return 204
+            return 405, {"error": "method not allowed"}
+    if len(parts) == 2 and parts[0] == "tracking" and method == "GET":
+        for shipment in SHIPMENTS.values():
+            if shipment["tracking"] == parts[1]:
+                return {"tracking": parts[1], "events": list(_TRAIL[shipment["status"]])}
+        return 404, {"error": "unknown tracking code"}
+    return 404, {"error": "no such route: %s %s" % (method, request.path)}
+
+
+mockhttp.serve(_server)
+reset()
+===CODE===
+"""Client for the carrier's shipping API.
+
+Every request needs an "Authorization: Bearer <token>" header and request
+bodies are JSON. A shipment has an id (used in /shipments/<id>) and a
+separate tracking code (used in /tracking/<code>).
+"""
+import requests
+
+
+def auth_headers(token):
+    """Return the headers every request needs."""
+    return {"Authorization": "Bearer " + token, "Accept": "application/json"}
+
+
+def shipment_url(shipment_id):
+    """Return the URL of one shipment: BASE/shipments/<id>."""
+    return "%s/shipments/%d" % (BASE, shipment_id)
+
+
+def list_shipments(token, status=None):
+    """Return the shipments as a list of dicts, optionally only those in one status.
+
+    GET /shipments answers {"shipments": [...]}; status is a query parameter.
+    """
+    params = {}
+    if status is not None:
+        params["status"] = status
+    resp = requests.get(BASE + "/shipments", headers=auth_headers(token), params=params)
+    resp.raise_for_status()
+    return resp.text["shipments"]
+
+
+def get_shipment(token, shipment_id):
+    """Return one shipment, or None when it does not exist (404)."""
+    resp = requests.get(shipment_url(shipment_id), headers=auth_headers(token))
+    if resp.status_code == 404:
+        return None
+    resp.raise_for_status()
+    return resp.json()
+
+
+def create_shipment(token, recipient, city, weight_kg, express=False):
+    """Create a shipment and return its id.
+
+    POST /shipments takes a JSON body with recipient, city and weight_kg
+    (all required) and express (optional), and answers 201 with the new
+    shipment. Any other status raises RuntimeError with the API's message.
+    """
+    payload = {"recipient": recipient, "city": city, "weight": weight_kg, "express": express}
+    resp = requests.post(BASE + "/shipments", headers=auth_headers(token), json=payload)
+    if resp.status_code != 201:
+        raise RuntimeError("create failed: %s" % resp.json().get("error"))
+    return resp.json()["id"]
+
+
+def create_many(token, rows):
+    """Create one shipment per (recipient, city, weight_kg) row and return the new ids."""
+    return [create_shipment(token, recipient, city, weight_kg) for recipient, city, weight_kg in rows]
+
+
+def set_express(token, shipment_id, express):
+    """Switch express delivery on or off and return the updated shipment.
+
+    Only the express flag changes; every other field stays as it was.
+    The API offers PUT /shipments/<id>, which replaces the whole shipment
+    with the body, and PATCH /shipments/<id>, which changes only the
+    fields in the body.
+    """
+    resp = requests.put(shipment_url(shipment_id), headers=auth_headers(token), json={"express": express})
+    resp.raise_for_status()
+    return resp.json()
+
+
+def cancel_shipment(token, shipment_id):
+    """Cancel a shipment by setting its status to "cancelled".
+
+    Returns True when the API answers 200 and False when it answers 409,
+    which it does for a shipment that was already delivered. Any other
+    error status raises requests.HTTPError.
+    """
+    resp = requests.patch(shipment_url(shipment_id), headers=auth_headers(token), json={"status": "cancelled"})
+    if resp.status_code == "200":
+        return True
+    if resp.status_code == 409:
+        return False
+    resp.raise_for_status()
+    return False
+
+
+def cancel_city(token, city):
+    """Cancel every packed shipment going to city and return the ids that were cancelled."""
+    cancelled = []
+    for shipment in list_shipments(token, status="packed"):
+        if shipment["city"] == city and cancel_shipment(token, shipment["id"]):
+            cancelled.append(shipment["id"])
+    return cancelled
+
+
+def delete_shipment(token, shipment_id):
+    """Delete a shipment. Returns True if it was deleted, False if it did not exist (404)."""
+    resp = requests.delete(shipment_url(shipment_id), headers=auth_headers(token))
+    if resp.status_code == 404:
+        return False
+    resp.raise_for_status()
+    return True
+
+
+def track(token, shipment):
+    """Return the list of tracking events for a shipment dict, oldest first.
+
+    GET /tracking/<code> looks a shipment up by its tracking code and
+    answers {"tracking": ..., "events": [...]}. Returns None when the
+    carrier does not know the code (404).
+    """
+    resp = requests.get("%s/tracking/%s" % (BASE, shipment["id"]), headers=auth_headers(token))
+    if resp.status_code == 404:
+        return None
+    resp.raise_for_status()
+    return resp.json()["events"]
+
+
+def last_event(token, shipment):
+    """Return the most recent tracking event, or "no tracking yet" when there are none."""
+    events = track(token, shipment)
+    return events[-1] if events else "no tracking yet"
+
+
+def request_label(token, shipment_id):
+    """Ask for a shipping label and return its URL.
+
+    POST /shipments/<id>/label answers 201 with {"label_url": ...}. It
+    needs an Idempotency-Key header, so that asking twice gives the same
+    label; this client uses the text "label-<id>" as the key.
+    """
+    headers = auth_headers(token)
+    headers["Idempotency-Key"] = shipment_id
+    resp = requests.post(shipment_url(shipment_id) + "/label", headers=headers)
+    resp.raise_for_status()
+    return resp.json()["label_url"]
+
+
+def labels_for(token, shipment_ids):
+    """Return {shipment id: label URL} for the given ids."""
+    return {shipment_id: request_label(token, shipment_id) for shipment_id in shipment_ids}
+
+
+def total_weight(shipments):
+    """Return the combined weight of the shipments in kg, rounded to 2 places."""
+    return round(sum(shipment["weight_kg"] for shipment in shipments), 2)
+
+
+def heaviest(shipments):
+    """Return the heaviest shipment, or None for an empty list."""
+    return max(shipments, key=lambda shipment: shipment["weight_kg"], default=None)
+
+
+def by_city(shipments):
+    """Return {city: [shipment ids]} with the ids in list order."""
+    grouped = {}
+    for shipment in shipments:
+        grouped.setdefault(shipment["city"], []).append(shipment["id"])
+    return grouped
+
+
+def express_ids(shipments):
+    """Return the ids of the express shipments."""
+    return [shipment["id"] for shipment in shipments if shipment["express"]]
+
+
+def status_line(token, shipment):
+    """Return one line such as "TRK-1002 Bo Chen, York: in transit"."""
+    return "%s %s, %s: %s" % (shipment["tracking"], shipment["recipient"], shipment["city"], last_event(token, shipment))
+
+
+def dispatch_report(token):
+    """Return a report dict for today's dispatch.
+
+    Keys: count (all shipments), to_send (ids of packed shipments),
+    weight_to_send (kg), cities ({city: [ids]} of the packed shipments),
+    express (ids of express shipments) and in_transit (status lines of
+    the shipments already sent).
+    """
+    everything = list_shipments(token)
+    packed = [shipment for shipment in everything if shipment["status"] == "packed"]
+    sent = [shipment for shipment in everything if shipment["status"] == "sent"]
+    return {
+        "count": len(everything),
+        "to_send": [shipment["id"] for shipment in packed],
+        "weight_to_send": total_weight(packed),
+        "cities": by_city(packed),
+        "express": express_ids(everything),
+        "in_transit": [status_line(token, shipment) for shipment in sent],
+    }
+
+
+if __name__ == "__main__":
+    print("packed:", [shipment["id"] for shipment in list_shipments(TOKEN, status="packed")])
+    new_id = create_shipment(TOKEN, "Gus Hale", "Hull", 1.5)
+    print("created:", new_id, get_shipment(TOKEN, new_id))
+    print("express on:", set_express(TOKEN, 1, True))
+    print("cancel 6:", cancel_shipment(TOKEN, 6), "| cancel 3 (delivered):", cancel_shipment(TOKEN, 3))
+    print("tracking for 2:", track(TOKEN, get_shipment(TOKEN, 2)))
+    print("label:", request_label(TOKEN, 4))
+    print("report:", dispatch_report(TOKEN))
+===HELPERS===
+requests (the real library)
+    Calls go to this drill's fake carrier API. Nothing leaves the page.
+BASE, TOKEN
+    "https://ship.example.test/api" and a valid token. Every request needs "Authorization: Bearer <TOKEN>" (else 401).
+GET /shipments               -> 200 {"shipments": [...]}; optional query parameter status
+POST /shipments              -> 201 with the new shipment; JSON body: recipient, city, weight_kg (required), express. 422 names a missing field.
+GET /shipments/<id>          -> 200 with the shipment, or 404
+PUT /shipments/<id>          -> 200; REPLACES the shipment with the body: any field left out goes back to its blank default
+PATCH /shipments/<id>        -> 200; changes only the fields in the body. 409 when cancelling a delivered shipment.
+DELETE /shipments/<id>       -> 204 with an empty body, or 404
+POST /shipments/<id>/label   -> 201 {"label_url": ...}; needs an Idempotency-Key header (400 without). The same key gives the same label.
+GET /tracking/<code>         -> 200 {"tracking": ..., "events": [...]}, or 404. <code> is the tracking code, e.g. TRK-1002, not the id.
+SHIPMENTS
+    The server's data: {id: shipment}, six to start with, for example
+    {"id": 2, "tracking": "TRK-1002", "recipient": "Bo Chen", "city": "York", "weight_kg": 0.4, "status": "sent", "express": True}.
+LABELS
+    {idempotency key: label URL} for every label issued.
+mockhttp.calls
+    The requests received so far: mockhttp.calls[-1].method, .url, .headers, .json.
+===TESTS===
+def test_list_shipments():
+    assert [s["id"] for s in list_shipments(TOKEN)] == [1, 2, 3, 4, 5, 6], "list_shipments should return all six shipments"
+    assert [s["id"] for s in list_shipments(TOKEN, status="packed")] == [1, 4, 6], "the status filter is off"
+
+
+def test_get_shipment():
+    assert get_shipment(TOKEN, 2)["recipient"] == "Bo Chen" and get_shipment(TOKEN, 99) is None, "get_shipment is off"
+    assert heaviest(list(SHIPMENTS.values()))["id"] == 3 and heaviest([]) is None, "heaviest is off"
+
+
+def test_create_shipment():
+    new_id = create_shipment(TOKEN, "Gus Hale", "Hull", 1.5, express=True)
+    assert new_id == 7 and SHIPMENTS[7]["weight_kg"] == 1.5 and SHIPMENTS[7]["express"] is True, "the new shipment should be id 7 with its weight"
+    assert create_many(TOKEN, [("Hal Ito", "York", 2.0), ("Ivy Jones", "Leeds", 0.3)]) == [8, 9], "create_many should return the new ids"
+
+
+def test_set_express_changes_only_the_flag():
+    updated = set_express(TOKEN, 1, True)
+    assert updated["express"] is True, "express should now be on"
+    assert SHIPMENTS[1]["recipient"] == "Ada Byron" and SHIPMENTS[1]["city"] == "Leeds" and SHIPMENTS[1]["weight_kg"] == 2.5, "the other fields changed: %r" % (SHIPMENTS[1],)
+
+
+def test_cancel_shipment():
+    assert cancel_shipment(TOKEN, 1) is True and SHIPMENTS[1]["status"] == "cancelled", "cancelling shipment 1 should return True"
+    assert cancel_shipment(TOKEN, 3) is False and SHIPMENTS[3]["status"] == "delivered", "a delivered shipment cannot be cancelled: False"
+
+
+def test_cancel_city():
+    assert cancel_city(TOKEN, "Leeds") == [1, 6], "the packed Leeds shipments are 1 and 6, got %r" % (cancel_city(TOKEN, "Leeds"),)
+
+
+def test_delete_shipment():
+    assert delete_shipment(TOKEN, 2) is True and 2 not in SHIPMENTS and delete_shipment(TOKEN, 2) is False, "delete should be True, then False"
+
+
+def test_track_uses_the_tracking_code():
+    assert track(TOKEN, dict(SHIPMENTS[2])) == ["label created", "picked up", "in transit"], "shipment 2 has three events, got %r" % (track(TOKEN, dict(SHIPMENTS[2])),)
+    assert track(TOKEN, {"id": 1, "tracking": "TRK-0000"}) is None, "an unknown tracking code should give None"
+    assert last_event(TOKEN, dict(SHIPMENTS[3])) == "delivered", "last_event is off"
+
+
+def test_request_label():
+    first = request_label(TOKEN, 4)
+    assert first.startswith("https://labels.example.test/TRK-1004"), "expected a label URL, got %r" % (first,)
+    assert request_label(TOKEN, 4) == first and list(LABELS) == ["label-4"], "asking twice should reuse the key label-4: %r" % (list(LABELS),)
+    assert sorted(labels_for(TOKEN, [1, 6])) == [1, 6] and len(LABELS) == 3, "labels_for is off"
+
+
+def test_dispatch_report():
+    report = dispatch_report(TOKEN)
+    assert report["count"] == 6 and report["to_send"] == [1, 4, 6] and report["weight_to_send"] == 6.6, "counts or weight are off: %r" % (report,)
+    assert report["cities"] == {"Leeds": [1, 6], "Hull": [4]} and report["express"] == [2, 4], "cities or express are off: %r" % (report,)
+    assert report["in_transit"] == ["TRK-1002 Bo Chen, York: in transit", "TRK-1005 Ed Fox, York: in transit"], "in_transit is off: %r" % (report["in_transit"],)
+===REVIEW===
+purpose: A thin client for a carrier's REST API (list, read, create, update, cancel, delete, track and label shipments) plus a dispatch report built from those calls.
+better: Send every request through one helper on a requests.Session that adds the auth header, sets a timeout, checks the status and raises one ApiError type, so each function only states the verb, the path and the payload.
+better: Stop returning a mix of None, False and exceptions for failures; decide which failures are expected (404, 409) and model them the same way everywhere.
+better: dispatch_report makes one tracking request per sent shipment; ask for a bulk endpoint or cache the lookups.
+better: Retry 429 and 5xx with backoff. The label call is already safe to retry because of its idempotency key; creating a shipment is not.
+===BUG===
+type: api_calls
+summary: indexes resp.text, which is a string, not the parsed JSON
+runtime: resp.text is the body as one string. Indexing a string with "shipments" raises TypeError: string indices must be integers, not 'str'. Every function that lists shipments fails the same way.
+explain: The body has to be parsed first. resp.json() returns the dict; resp.text is only the raw characters.
+---find---
+    return resp.text["shipments"]
+---replace---
+    return resp.json()["shipments"]
+===BUG===
+type: api_calls
+summary: sends the weight under a field name the API does not use
+runtime: The body has "weight" but the API requires "weight_kg". It answers 422 with "weight_kg is required", and the function raises RuntimeError: create failed: weight_kg is required. No shipment is created.
+explain: Field names in a JSON body must match the API's exactly. The docstring and the API both call the field weight_kg.
+---find---
+    payload = {"recipient": recipient, "city": city, "weight": weight_kg, "express": express}
+---replace---
+    payload = {"recipient": recipient, "city": city, "weight_kg": weight_kg, "express": express}
+===BUG===
+type: api_calls
+summary: PUT replaces the whole shipment, wiping the other fields
+runtime: PUT /shipments/1 with {"express": true} replaces the stored shipment. The API answers 200, but recipient and city are now "", weight_kg is 0.0 and status is back to "packed". The returned dict shows the damage; no error is raised.
+explain: PUT means "here is the complete new resource". To change one field and keep the rest, the verb is PATCH.
+---find---
+    resp = requests.put(shipment_url(shipment_id), headers=auth_headers(token), json={"express": express})
+---replace---
+    resp = requests.patch(shipment_url(shipment_id), headers=auth_headers(token), json={"express": express})
+===BUG===
+type: types
+summary: compares the integer status code with the string "200"
+runtime: resp.status_code is the int 200, and 200 == "200" is False. The code falls through: it is not 409, raise_for_status() does nothing for a 200, and the function returns False. The shipment is cancelled on the server but the caller is told it was not, so cancel_city() returns [].
+explain: status_code is an int. Compare it with 200, not "200".
+---find---
+    if resp.status_code == "200":
+---replace---
+    if resp.status_code == 200:
+===BUG===
+type: api_calls
+summary: looks up tracking by the shipment id instead of the tracking code
+runtime: For shipment 2 the request is GET /tracking/2, but the carrier files tracking under "TRK-1002". It answers 404, which the function turns into None. Every shipment looks as if it had no tracking, and last_event() says "no tracking yet". No exception.
+explain: The path parameter has to be the identifier that endpoint uses. /tracking/<code> wants shipment["tracking"].
+---find---
+    resp = requests.get("%s/tracking/%s" % (BASE, shipment["id"]), headers=auth_headers(token))
+---replace---
+    resp = requests.get("%s/tracking/%s" % (BASE, shipment["tracking"]), headers=auth_headers(token))
+===BUG===
+type: api_calls
+summary: puts an int into a header value
+runtime: Header values must be text. requests refuses to build the request and raises requests.exceptions.InvalidHeader: Header part (4) from ('Idempotency-Key', 4) must be of type str or bytes, not <class 'int'>. Nothing is sent.
+explain: Everything in headers is a string. The docstring also says what the key should be: the text "label-<id>".
+---find---
+    headers["Idempotency-Key"] = shipment_id
+---replace---
+    headers["Idempotency-Key"] = "label-%d" % shipment_id
+===END===

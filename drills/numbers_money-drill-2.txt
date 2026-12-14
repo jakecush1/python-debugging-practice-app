@@ -1,0 +1,57 @@
+===META===
+topic: numbers_money
+level: drill
+try: divmod(1000, 3)
+===TITLE===
+Split the bill
+===TASK===
+split_bill(total_cents, people) should return shares that add up to the bill exactly, with the leftover cents going to the first people.
+===SETUP===
+def reset():
+    pass
+===CODE===
+def split_bill(total_cents, people):
+    """Split a bill between people and return each person's share in cents.
+
+    The shares always add up to total_cents exactly. When the bill does
+    not divide evenly, the first people in the list pay one cent more:
+    1000 cents between 3 is [334, 333, 333].
+    """
+    share = total_cents // people
+    return [share] * people
+
+
+def unpaid(total_cents, shares):
+    """Return how many cents of the bill the shares leave uncovered."""
+    return total_cents - sum(shares)
+
+
+if __name__ == "__main__":
+    shares = split_bill(1000, 3)
+    print("shares:", shares, "| left unpaid:", unpaid(1000, shares))
+===HELPERS===
+No helpers in this drill.
+    Call split_bill(total_cents, people) with a few bills, for example split_bill(1000, 3) and split_bill(500, 4).
+===TESTS===
+def test_uneven_split_adds_up():
+    assert split_bill(1000, 3) == [334, 333, 333], "1000 cents between 3 should be [334, 333, 333], got %r" % (split_bill(1000, 3),)
+    assert unpaid(1000, split_bill(1000, 3)) == 0, "the shares should cover the whole bill"
+
+
+def test_two_cents_left_over():
+    assert split_bill(1001, 4) == [251, 250, 250, 250] and split_bill(5, 3) == [2, 2, 1], "leftover cents go to the first people"
+
+
+def test_even_split():
+    assert split_bill(900, 3) == [300, 300, 300] and split_bill(0, 2) == [0, 0], "a bill that divides evenly is off"
+===BUG===
+summary: floor division drops the leftover cents
+runtime: 1000 // 3 is 333 and the remainder of 1 is discarded. split_bill(1000, 3) returns [333, 333, 333], which adds up to 999, so one cent of the bill is never charged to anyone. No exception.
+explain: Integer division throws the remainder away. divmod() returns both parts, and the remainder says how many people pay one cent more.
+---find---
+    share = total_cents // people
+    return [share] * people
+---replace---
+    share, extra = divmod(total_cents, people)
+    return [share + 1] * extra + [share] * (people - extra)
+===END===

@@ -1,0 +1,59 @@
+===META===
+topic: business_rules
+level: drill
+try: can_refund(ORDERS[1], USERS[2])
+===TITLE===
+Who may refund an order
+===TASK===
+can_refund(order, user) should allow a refund only for a paid order, and only when the request comes from the buyer or from a support agent.
+===SETUP===
+ORDERS = [{"id": 1, "buyer_id": 7, "status": "paid"}, {"id": 2, "buyer_id": 7, "status": "pending"}, {"id": 3, "buyer_id": 9, "status": "paid"}]
+USERS = [{"id": 7, "role": "customer"}, {"id": 9, "role": "customer"}, {"id": 50, "role": "support"}]
+
+
+def reset():
+    pass
+===CODE===
+def can_refund(order, user):
+    """Decide whether user may refund order.
+
+    Rule 1: only a paid order can be refunded.
+    Rule 2: the request must come from the buyer or from a support agent.
+    Both rules must hold.
+    """
+    return user["role"] == "support" or user["id"] == order["buyer_id"] and order["status"] == "paid"
+
+
+def refundable(orders, user):
+    """Return the ids of the orders this user may refund."""
+    return [order["id"] for order in orders if can_refund(order, user)]
+
+
+if __name__ == "__main__":
+    for user in USERS:
+        print(user["role"], user["id"], "may refund:", refundable(ORDERS, user))
+===HELPERS===
+ORDERS
+    Three orders: 1 (buyer 7, paid), 2 (buyer 7, pending) and 3 (buyer 9, paid).
+USERS
+    Three users: customers 7 and 9, and support agent 50.
+===TESTS===
+def test_buyer():
+    assert refundable(ORDERS, USERS[0]) == [1], "buyer 7 may refund only the paid order 1, got %r" % (refundable(ORDERS, USERS[0]),)
+
+
+def test_support_cannot_refund_unpaid_orders():
+    assert refundable(ORDERS, USERS[2]) == [1, 3], "support may refund the paid orders 1 and 3, got %r" % (refundable(ORDERS, USERS[2]),)
+
+
+def test_other_customer():
+    assert refundable(ORDERS, USERS[1]) == [3], "customer 9 may refund only their own paid order 3"
+===BUG===
+summary: "and" binds tighter than "or", so the paid check only applies to the buyer
+runtime: Python reads the expression as support or (buyer and paid). For a support agent the first part is already True, so the status is never looked at: support may "refund" the pending order 2. refundable(ORDERS, support) returns [1, 2, 3]. No exception.
+explain: and is evaluated before or, as multiplication is before addition. The rule is (buyer or support) and paid, and it needs the parentheses to say so.
+---find---
+    return user["role"] == "support" or user["id"] == order["buyer_id"] and order["status"] == "paid"
+---replace---
+    return (user["role"] == "support" or user["id"] == order["buyer_id"]) and order["status"] == "paid"
+===END===

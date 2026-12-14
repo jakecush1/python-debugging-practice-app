@@ -1,0 +1,57 @@
+===META===
+topic: boundaries
+level: drill
+try: LOG[-0:]
+===TITLE===
+The last few log lines
+===TASK===
+recent(lines, count) should return the last count lines, and an empty list when count is 0.
+===SETUP===
+LOG = ["boot", "load config", "connect", "sync", "idle"]
+
+
+def reset():
+    pass
+===CODE===
+def recent(lines, count):
+    """Return the last count lines, oldest first.
+
+    recent(lines, 0) is an empty list, and a count larger than the list
+    returns every line.
+    """
+    return lines[-count:]
+
+
+def preview(lines, count):
+    """Return a short text for the status bar, such as "2 of 5: sync | idle"."""
+    shown = recent(lines, count)
+    return "%d of %d: %s" % (len(shown), len(lines), " | ".join(shown))
+
+
+if __name__ == "__main__":
+    print(preview(LOG, 2))
+    print(preview(LOG, 0))
+===HELPERS===
+LOG
+    Sample input: ["boot", "load config", "connect", "sync", "idle"].
+===TESTS===
+def test_last_two():
+    assert recent(LOG, 2) == ["sync", "idle"], "the last two lines are sync and idle"
+
+
+def test_zero_means_none():
+    assert recent(LOG, 0) == [], "asking for 0 lines should give [], got %r" % (recent(LOG, 0),)
+    assert preview(LOG, 0) == "0 of 5: ", "the preview for 0 lines is off: %r" % (preview(LOG, 0),)
+
+
+def test_more_than_there_are():
+    assert recent(LOG, 9) == LOG and recent([], 3) == [], "a large count returns everything; an empty list stays empty"
+===BUG===
+summary: lines[-0:] is the whole list, not an empty one
+runtime: -0 is just 0, so lines[-0:] means lines[0:], every line. recent(LOG, 0) returns all five lines and the status bar reads "5 of 5: boot | load config | connect | sync | idle" when it was asked to show none. Other counts work. No exception.
+explain: A negative slice start counts from the end, but zero cannot be negative. Compute the start from the length instead: lines[max(len(lines) - count, 0):].
+---find---
+    return lines[-count:]
+---replace---
+    return lines[max(len(lines) - count, 0):]
+===END===

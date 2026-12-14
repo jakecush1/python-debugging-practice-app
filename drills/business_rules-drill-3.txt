@@ -1,0 +1,65 @@
+===META===
+topic: business_rules
+level: drill
+try: sorted(CHANGES, key=lambda change: change["at"])
+===TITLE===
+A user's current role
+===TASK===
+current_role(changes, user) should return the role from the user's most recent change record.
+===SETUP===
+CHANGES = [
+    {"user": "ana", "role": "admin", "at": 30},
+    {"user": "ben", "role": "viewer", "at": 12},
+    {"user": "ana", "role": "viewer", "at": 5},
+    {"user": "ana", "role": "editor", "at": 18},
+    {"user": "ben", "role": "editor", "at": 40},
+]
+
+
+def reset():
+    pass
+===CODE===
+def current_role(changes, user):
+    """Return the role the user holds now, or None if they have no record.
+
+    changes is a list of {"user", "role", "at"} records in no particular
+    order. "at" is a timestamp, and the record with the latest one wins.
+    """
+    mine = sorted((change for change in changes if change["user"] == user), key=lambda change: change["at"])
+    if not mine:
+        return None
+    return mine[0]["role"]
+
+
+def admins(changes):
+    """Return the users whose current role is admin, sorted."""
+    return sorted(user for user in {change["user"] for change in changes} if current_role(changes, user) == "admin")
+
+
+if __name__ == "__main__":
+    print("ana:", current_role(CHANGES, "ana"), "| ben:", current_role(CHANGES, "ben"), "| admins:", admins(CHANGES))
+===HELPERS===
+CHANGES
+    Five role changes in no particular order. Ana was made viewer at time 5, editor at 18 and admin at 30;
+    Ben was made viewer at 12 and editor at 40.
+===TESTS===
+def test_latest_change_wins():
+    assert current_role(CHANGES, "ana") == "admin", "ana's latest change made her admin, got %r" % (current_role(CHANGES, "ana"),)
+    assert current_role(CHANGES, "ben") == "editor", "ben's latest change made him editor"
+
+
+def test_admins():
+    assert admins(CHANGES) == ["ana"], "ana is the only admin now, got %r" % (admins(CHANGES),)
+
+
+def test_unknown_user():
+    assert current_role(CHANGES, "zed") is None, "a user with no record has no role"
+===BUG===
+summary: takes the first record of an ascending sort, which is the oldest
+runtime: sorted() puts the earliest timestamp first. mine[0] is therefore the user's first change, not the latest: current_role(CHANGES, "ana") returns "viewer", her role at time 5, and admins() comes back empty although ana was made admin at time 30. No exception.
+explain: After an ascending sort the newest record is at the end. Take mine[-1], or use max() with the same key.
+---find---
+    return mine[0]["role"]
+---replace---
+    return mine[-1]["role"]
+===END===

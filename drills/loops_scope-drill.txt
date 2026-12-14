@@ -1,0 +1,63 @@
+===META===
+topic: loops_scope
+level: drill
+try: all_in_stock({"A1": 2, "C3": 2}, STOCK)
+===TITLE===
+Can the whole order ship
+===TASK===
+all_in_stock(order, stock) should be True only when every line of the order can be filled from stock.
+===SETUP===
+STOCK = {"A1": 5, "B2": 0, "C3": 2}
+ORDER = {"A1": 2, "B2": 1, "C3": 2}
+
+
+def reset():
+    pass
+===CODE===
+def all_in_stock(order, stock):
+    """True when every sku in the order has at least the ordered quantity in stock.
+
+    order maps sku to the quantity wanted; stock maps sku to the quantity held.
+    An empty order is trivially in stock.
+    """
+    for sku, quantity in order.items():
+        if stock.get(sku, 0) < quantity:
+            return False
+        return True
+    return True
+
+
+def shippable(orders, stock):
+    """Return the names of the orders that can ship in full."""
+    return [name for name, order in orders.items() if all_in_stock(order, stock)]
+
+
+if __name__ == "__main__":
+    print("whole order in stock:", all_in_stock(ORDER, STOCK))
+===HELPERS===
+STOCK
+    What the warehouse holds: {"A1": 5, "B2": 0, "C3": 2}.
+ORDER
+    A sample order: {"A1": 2, "B2": 1, "C3": 2}. B2 is out of stock, so it cannot ship in full.
+===TESTS===
+def test_one_missing_line_blocks_the_order():
+    assert all_in_stock(ORDER, STOCK) is False, "B2 is out of stock, so the order cannot ship in full"
+
+
+def test_fully_stocked_and_empty():
+    assert all_in_stock({"A1": 5, "C3": 1}, STOCK) is True and all_in_stock({}, STOCK) is True, "a fillable order or an empty one should be True"
+
+
+def test_shippable():
+    orders = {"first": {"A1": 1}, "second": {"A1": 1, "B2": 1}, "third": {"C3": 3}}
+    assert shippable(orders, STOCK) == ["first"], "only the first order can ship, got %r" % (shippable(orders, STOCK),)
+===BUG===
+summary: a return inside the loop ends it after the first line of the order
+runtime: The first sku, A1, is in stock, so the if is skipped and the next statement is "return True", still inside the loop. The function returns after looking at one line and never sees that B2 is out of stock. all_in_stock(ORDER, STOCK) is True. No exception.
+explain: "Every item passes" can only be answered after the loop has finished. The return True belongs after the loop, at the function's own indentation, where one already stands.
+---find---
+        return True
+    return True
+---replace---
+    return True
+===END===

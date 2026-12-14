@@ -1,0 +1,152 @@
+===META===
+topic: dicts_json
+level: file
+try: get_events()[1]
+===TITLE===
+Inbound webhook router
+===TASK===
+route(events) should group the JSON webhooks by type and list the cities they came from, whatever capitalisation the sender used for the Content-Type header and even when a user's address is null.
+===SETUP===
+EVENTS = [
+    {"headers": {"Content-Type": "application/json"}, "body": {"type": "signup", "user": {"name": "Ana", "address": {"city": "Leeds"}}}},
+    {"headers": {"content-type": "application/json; charset=utf-8"}, "body": {"type": "signup", "user": {"name": "Ben", "address": None}}},
+    {"headers": {"CONTENT-TYPE": "application/json"}, "body": {"type": "purchase", "user": {"name": "Chloe", "address": {"city": "York"}}}},
+    {"headers": {"Content-Type": "text/plain"}, "body": {"type": "ping"}},
+    {"headers": {"Content-Type": "application/json"}, "body": {"type": "purchase", "user": None}},
+    {"headers": {"content-type": "application/json"}, "body": {"type": "signup", "user": {"name": "Dev", "address": {"city": "Leeds"}}}},
+    {"headers": {}, "body": {"type": "ping"}},
+]
+
+
+def reset():
+    pass
+
+
+def get_events():
+    import copy
+    return copy.deepcopy(EVENTS)
+===CODE===
+"""Sort inbound webhooks by type.
+
+An event is {"headers": {...}, "body": {...}}. Only events whose
+Content-Type header says application/json are routed; the others are
+skipped. A JSON body has a "type" and usually a "user" with an "address".
+"""
+
+
+def header(headers, name):
+    """Return the value of a header, or None when it is absent.
+
+    HTTP header names are not case-sensitive: "Content-Type",
+    "content-type" and "CONTENT-TYPE" are the same header.
+    """
+    return headers.get(name)
+
+
+def is_json(event):
+    """True when the event's Content-Type starts with application/json."""
+    content_type = header(event["headers"], "Content-Type") or ""
+    return content_type.startswith("application/json")
+
+
+def city_of(body):
+    """Return the city the event's user is in.
+
+    Returns "unknown" when the user, the address or the city is missing
+    or null.
+    """
+    return body.get("user", {}).get("address", {}).get("city", "unknown")
+
+
+def group_by_type(events):
+    """Return {event type: [bodies]} for the JSON events, in arrival order."""
+    groups = {}
+    for event in events:
+        if is_json(event):
+            groups.get(event["body"]["type"], []).append(event["body"])
+    return groups
+
+
+def cities(events):
+    """Return the cities of the JSON events, sorted, without repeats."""
+    return sorted({city_of(event["body"]) for event in events if is_json(event)})
+
+
+def route(events):
+    """Return the routing summary: counts per type, cities and how many events were skipped."""
+    groups = group_by_type(events)
+    routed = sum(len(bodies) for bodies in groups.values())
+    return {
+        "types": {kind: len(bodies) for kind, bodies in groups.items()},
+        "cities": cities(events),
+        "skipped": len(events) - routed,
+    }
+
+
+if __name__ == "__main__":
+    events = get_events()
+    print("JSON events:", [is_json(event) for event in events])
+    print("grouped:", {kind: len(bodies) for kind, bodies in group_by_type(events).items()})
+    print("summary:", route(events))
+===HELPERS===
+get_events() -> list of events
+    A fresh copy of the seven sample webhooks. Five are JSON, but their senders wrote the header name three ways:
+    "Content-Type", "content-type" and "CONTENT-TYPE". Ben's address is null and one purchase has user null.
+EVENTS
+    The same events as stored. Print EVENTS[1] to see the lower-case header and the null address.
+===TESTS===
+def test_header_ignores_case():
+    assert header({"content-type": "a/b"}, "Content-Type") == "a/b" and header({"CONTENT-TYPE": "a/b"}, "Content-Type") == "a/b", "the header should be found whatever its capitalisation"
+    assert header({"Accept": "x"}, "Content-Type") is None, "a header that is absent gives None"
+
+
+def test_is_json():
+    assert [is_json(event) for event in get_events()] == [True, True, True, False, True, True, False], "five of the seven events are JSON: %r" % ([is_json(event) for event in get_events()],)
+
+
+def test_city_of_copes_with_null():
+    events = get_events()
+    assert city_of(events[0]["body"]) == "Leeds", "Ana is in Leeds"
+    assert city_of(events[1]["body"]) == "unknown" and city_of(events[4]["body"]) == "unknown" and city_of({}) == "unknown", "a null address or user should give unknown"
+
+
+def test_group_by_type():
+    groups = group_by_type(get_events())
+    assert {kind: len(bodies) for kind, bodies in groups.items()} == {"signup": 3, "purchase": 2}, "groups are off: %r" % ({kind: len(bodies) for kind, bodies in groups.items()},)
+    assert [body["user"]["name"] for body in groups["signup"]] == ["Ana", "Ben", "Dev"], "signups should be in arrival order"
+
+
+def test_route():
+    assert route(get_events()) == {"types": {"signup": 3, "purchase": 2}, "cities": ["Leeds", "York", "unknown"], "skipped": 2}, "summary is off: %r" % (route(get_events()),)
+===BUG===
+type: dicts_json
+summary: looks the header up with exact capitalisation
+runtime: dict keys are case-sensitive, so headers.get("Content-Type") finds nothing in {"content-type": ...} or {"CONTENT-TYPE": ...}. Three JSON events are judged not to be JSON and skipped: is_json() is True for only two of the seven events. No exception.
+explain: Header names have to be compared without regard to case. Walk the items and compare lower-cased names.
+---find---
+    return headers.get(name)
+---replace---
+    for key, value in headers.items():
+        if key.lower() == name.lower():
+            return value
+    return None
+===BUG===
+type: dicts_json
+summary: a .get() default does not help when the key is present with null
+runtime: Ben's body has "address": null. .get("address", {}) returns that None, because the default is only used when the key is missing, and None.get("city", ...) raises AttributeError: 'NoneType' object has no attribute 'get'.
+explain: A default covers a missing key, not a null value. Use "or {}" after each step so that None is replaced as well.
+---find---
+    return body.get("user", {}).get("address", {}).get("city", "unknown")
+---replace---
+    address = (body.get("user") or {}).get("address") or {}
+    return address.get("city") or "unknown"
+===BUG===
+type: dicts_json
+summary: appends to a list that .get() made up and nobody keeps
+runtime: groups.get(kind, []) returns a brand-new empty list whenever the type is not in the dict yet. The body is appended to that temporary list, which is then thrown away; nothing is ever stored in groups. group_by_type() returns {} and every event counts as skipped. No exception.
+explain: get() never changes the dict. setdefault(kind, []) stores the new list under the key and returns it, so the append lands in the dict.
+---find---
+            groups.get(event["body"]["type"], []).append(event["body"])
+---replace---
+            groups.setdefault(event["body"]["type"], []).append(event["body"])
+===END===

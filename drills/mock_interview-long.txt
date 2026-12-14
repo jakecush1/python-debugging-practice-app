@@ -1,0 +1,519 @@
+===META===
+topic: mock_interview
+level: long
+try: requests.get(BASE + "/invoices", headers=auth_headers(TOKEN), params={"per_page": 3}).json()
+===TITLE===
+Vendor invoice sync
+===TASK===
+run_sync() should fetch every approved vendor invoice, post each one to the ledger in batches, mark the stored ones as synced and return an accurate report.
+===SETUP===
+import mockhttp
+
+TOKEN = "vnd-t0ken"
+BASE = "https://vendor.example.test/api"
+MAX_PER_PAGE = 10
+MAX_ENTRIES = 4
+INVOICES = {}
+LEDGER = []
+_SEED = [
+    (1, "INV-0001", "Acme Paper", "125.50", "USD", "approved", "2026-03-01", ["office"]),
+    (2, "INV-0002", "Bolt Hardware", "1,250.00", "USD", "approved", "2026-03-03", None),
+    (3, "INV-0003", "Acme Paper", "89.99", "USD", "approved", "2026-03-05", []),
+    (4, "INV-0004", "Cirrus Hosting", "900.00", "USD", "approved", "2026-02-20", ["cloud", "recurring"]),
+    (5, "INV-0005", "Delta Freight", "310.25", "CAD", "approved", "2026-03-10", None),
+    (6, "INV-0006", "Bolt Hardware", "47.10", "USD", "paid", "2026-02-11", ["tools"]),
+    (7, "INV-0007", "Cirrus Hosting", "900.00", "USD", "approved", "2026-03-20", ["cloud", "recurring"]),
+    (8, "INV-0008", "Echo Catering", "560.00", "USD", "approved", "2026-03-02", ["events"]),
+    (9, "INV-0009", "Acme Paper", "19.99", "USD", "approved", "2026-03-15", None),
+    (10, "INV-0010", "Delta Freight", "2,040.75", "CAD", "draft", "2026-03-18", ["freight"]),
+    (11, "INV-0011", "Echo Catering", "75.00", "USD", "approved", "2026-03-09", []),
+    (12, "INV-0012", "Bolt Hardware", "330.40", "USD", "approved", "2026-03-22", ["tools"]),
+    (13, "INV-0013", "Fig Design", "1,800.00", "USD", "approved", "2026-03-25", ["design"]),
+]
+
+
+def reset():
+    INVOICES.clear()
+    LEDGER.clear()
+    for id_, number, vendor, amount, currency, status, due, tags in _SEED:
+        INVOICES[id_] = {"id": id_, "number": number, "vendor": vendor, "amount": amount, "currency": currency,
+                         "status": status, "due": due, "tags": None if tags is None else list(tags)}
+
+
+def _entry_problem(entry):
+    if not isinstance(entry, dict):
+        return "must be an object"
+    for key, kind in (("invoice_id", int), ("amount_cents", int), ("currency", str)):
+        if key not in entry:
+            return "%s is missing" % key
+        if not isinstance(entry[key], kind) or isinstance(entry[key], bool):
+            return "%s must be %s" % (key, "an integer" if kind is int else "a string")
+    return None
+
+
+def _server(request):
+    if request.headers.get("Authorization") != "Bearer " + TOKEN:
+        return 401, {"error": "missing or malformed bearer token"}
+    parts = [p for p in request.path.split("/") if p][1:]
+    method = request.method
+    if parts == ["invoices"]:
+        if method != "GET":
+            return 405, {"error": "method not allowed on the collection"}
+        q = request.query
+        try:
+            page, per_page = int(q.get("page", 1)), min(int(q.get("per_page", 5)), MAX_PER_PAGE)
+        except ValueError:
+            return 400, {"error": "page and per_page must be numbers"}
+        if page < 1 or per_page < 1:
+            return 400, {"error": "page and per_page start at 1"}
+        rows = [dict(i) for i in INVOICES.values() if "status" not in q or i["status"] == q["status"]]
+        pages = max(1, -(-len(rows) // per_page))
+        return {"data": rows[(page - 1) * per_page:page * per_page], "page": page, "total_pages": pages, "total": len(rows)}
+    if len(parts) == 2 and parts[0] == "invoices":
+        if not parts[1].isdigit() or int(parts[1]) not in INVOICES:
+            return 404, {"error": "no such invoice"}
+        invoice = INVOICES[int(parts[1])]
+        if method == "GET":
+            return dict(invoice)
+        if method == "PATCH":
+            body = request.json
+            if not isinstance(body, dict) or "status" not in body:
+                return 422, {"error": "expected a JSON body with a status"}
+            invoice["status"] = body["status"]
+            return dict(invoice)
+        return 405, {"error": "method not allowed"}
+    if parts == ["ledger", "entries"] and method == "POST":
+        body = request.json
+        entries = body.get("entries") if isinstance(body, dict) else None
+        if not isinstance(entries, list) or not entries:
+            return 422, {"error": "entries must be a non-empty list in a JSON body"}
+        if len(entries) > MAX_ENTRIES:
+            return 413, {"error": "at most %d entries per request" % MAX_ENTRIES}
+        for n, entry in enumerate(entries):
+            problem = _entry_problem(entry)
+            if problem:
+                return 422, {"error": "entry %d: %s" % (n, problem)}
+        LEDGER.extend(dict(e) for e in entries)
+        return 201, {"accepted": len(entries), "ids": [str(e["invoice_id"]) for e in entries]}
+    return 404, {"error": "no such route: %s %s" % (method, request.path)}
+
+
+mockhttp.serve(_server)
+reset()
+===CODE===
+"""Sync approved vendor invoices into the accounting ledger.
+
+The vendor API lists invoices a page at a time. Amounts arrive as text
+("1,250.00"), dates as ISO strings and tags as a list or null. Approved
+invoices are posted to the ledger in small batches, then marked as synced.
+Every request needs an "Authorization: Bearer <token>" header.
+"""
+from datetime import date
+
+import requests
+
+PER_PAGE = 20
+REVIEW_LIMIT_CENTS = 100000
+
+
+def auth_headers(token):
+    """Return the headers every request needs."""
+    return {"Authorization": "Bearer " + token, "Accept": "application/json"}
+
+
+def fetch_invoices(token, status=None):
+    """Return every invoice as the API sends it, following the pages.
+
+    With status, only invoices in that status. GET /invoices answers
+    {"data": [...], "page": N, "total_pages": P, "total": T}. Pages start
+    at 1, and the API never returns more than 10 rows a page, whatever
+    per_page asks for.
+    """
+    invoices = []
+    page = 1
+    while True:
+        params = {"page": page, "per_page": PER_PAGE}
+        if status is not None:
+            params["status"] = status
+        resp = requests.get(BASE + "/invoices", headers=auth_headers(token), params=params)
+        resp.raise_for_status()
+        body = resp.json()
+        invoices.extend(body["data"])
+        if len(body["data"]) < PER_PAGE:
+            break
+        page += 1
+    return invoices
+
+
+def get_invoice(token, invoice_id):
+    """Return one raw invoice, or None if it does not exist (404)."""
+    resp = requests.get("%s/invoices/%d" % (BASE, invoice_id), headers=auth_headers(token))
+    if resp.status_code == 404:
+        return None
+    resp.raise_for_status()
+    return resp.json()
+
+
+def parse_amount(text):
+    """Convert the API's amount text to integer cents: "1,250.00" gives 125000."""
+    return round(float(text.replace(",", "")) * 100)
+
+
+def normalise(raw):
+    """Turn one raw invoice into the record the rest of this module uses.
+
+    The result has id (int), number, vendor, currency and status as sent,
+    amount_cents (int), due (a datetime.date) and tags, which is always a
+    list: the API sends null when an invoice has no tags.
+    """
+    return {
+        "id": raw["id"],
+        "number": raw["number"],
+        "vendor": raw["vendor"],
+        "amount_cents": parse_amount(raw["amount"]),
+        "currency": raw["currency"],
+        "status": raw["status"],
+        "due": date.fromisoformat(raw["due"]),
+        "tags": raw["tags"],
+    }
+
+
+def normalise_all(raw_invoices):
+    """Normalise a list of raw invoices, keeping their order."""
+    return [normalise(raw) for raw in raw_invoices]
+
+
+def has_tag(invoice, tag):
+    """True when the invoice carries that tag."""
+    return tag in invoice["tags"]
+
+
+def tag_counts(invoices):
+    """Return {tag: number of invoices carrying it}."""
+    counts = {}
+    for invoice in invoices:
+        for tag in invoice["tags"]:
+            counts[tag] = counts.get(tag, 0) + 1
+    return counts
+
+
+def is_overdue(invoice, today):
+    """True when the due date is before today and the invoice is not paid."""
+    return invoice["due"] < today and invoice["status"] != "paid"
+
+
+def overdue(invoices, today):
+    """Return the numbers of the overdue invoices, earliest due date first."""
+    late = [invoice for invoice in invoices if is_overdue(invoice, today)]
+    return [invoice["number"] for invoice in sorted(late, key=lambda invoice: invoice["due"])]
+
+
+def needs_review(invoices, limit_cents=REVIEW_LIMIT_CENTS):
+    """Return the numbers of invoices of limit_cents or more, in input order."""
+    return [invoice["number"] for invoice in invoices if invoice["amount_cents"] >= limit_cents]
+
+
+def total_by_currency(invoices):
+    """Return {currency: total amount in cents}."""
+    totals = {}
+    for invoice in invoices:
+        totals[invoice["currency"]] = totals.get(invoice["currency"], 0) + invoice["amount_cents"]
+    return totals
+
+
+def vendor_totals(invoices):
+    """Return (vendor, total_cents) pairs, largest total first.
+
+    Vendors with the same total are in name order, A to Z.
+    """
+    totals = {}
+    for invoice in invoices:
+        totals[invoice["vendor"]] = totals.get(invoice["vendor"], 0) + invoice["amount_cents"]
+    return sorted(totals.items(), key=lambda pair: (-pair[1], pair[0]))
+
+
+def largest_invoice(invoices):
+    """Return the invoice (the whole record) with the highest amount_cents.
+
+    Returns None for an empty list.
+    """
+    if not invoices:
+        return None
+    return max(invoice["amount_cents"] for invoice in invoices)
+
+
+def to_entry(invoice):
+    """Build the ledger entry for one normalised invoice.
+
+    The ledger wants invoice_id and amount_cents as integers and currency
+    as a string; memo is free text.
+    """
+    return {
+        "invoice_id": invoice["id"],
+        "amount_cents": invoice["amount_cents"],
+        "currency": invoice["currency"],
+        "memo": "%s %s" % (invoice["number"], invoice["vendor"]),
+    }
+
+
+def post_entries(token, entries):
+    """POST one batch of entries to the ledger and return the stored ids.
+
+    POST /ledger/entries takes a JSON body {"entries": [...]} with at most
+    MAX_ENTRIES entries and answers 201 with {"accepted": n, "ids": [...]}.
+    The ids are the invoice ids of the stored entries, and the ledger sends
+    them as strings. Any other status raises RuntimeError carrying the
+    ledger's error message.
+    """
+    resp = requests.post(BASE + "/ledger/entries", headers=auth_headers(token), json={"entries": entries})
+    return resp.json().get("ids", [])
+
+
+def sync_to_ledger(token, entries):
+    """Send every entry, in order, in batches of at most MAX_ENTRIES.
+
+    Returns the ids the ledger stored, in the order they were sent.
+    """
+    stored = []
+    for start in range(1, len(entries), MAX_ENTRIES):
+        stored.extend(post_entries(token, entries[start:start + MAX_ENTRIES]))
+    return stored
+
+
+def mark_synced(token, invoice_id):
+    """Set one invoice's status to "synced" and return the updated invoice.
+
+    PATCH /invoices/<id> takes a JSON body with the fields to change.
+    """
+    resp = requests.patch(BASE + "/invoices", headers=auth_headers(token), json={"id": invoice_id, "status": "synced"})
+    resp.raise_for_status()
+    return resp.json()
+
+
+def mark_all_synced(token, invoices, stored_ids):
+    """Mark as synced every invoice whose id the ledger stored.
+
+    stored_ids is the list post_entries returns. Returns how many
+    invoices were marked.
+    """
+    marked = 0
+    for invoice in invoices:
+        if invoice["id"] in stored_ids:
+            mark_synced(token, invoice["id"])
+            marked += 1
+    return marked
+
+
+def report_lines(report):
+    """Return the sync report as text lines."""
+    lines = ["fetched %d, stored %d, marked %d" % (report["fetched"], report["stored"], report["marked"])]
+    for currency in sorted(report["totals"]):
+        lines.append("%s %.2f" % (currency, report["totals"][currency] / 100))
+    lines.append("largest: %s" % report["largest"])
+    lines.append("for review: %s" % ", ".join(report["review"]))
+    return lines
+
+
+def run_sync(token, today):
+    """Sync the approved invoices and return a report dict.
+
+    Keys: fetched, stored and marked (counts), totals ({currency: cents}),
+    largest (the number of the largest invoice), review (numbers of the
+    invoices at or above the review limit) and overdue (numbers).
+    """
+    invoices = normalise_all(fetch_invoices(token, status="approved"))
+    stored_ids = sync_to_ledger(token, [to_entry(invoice) for invoice in invoices])
+    marked = mark_all_synced(token, invoices, stored_ids)
+    biggest = largest_invoice(invoices)
+    return {
+        "fetched": len(invoices),
+        "stored": len(stored_ids),
+        "marked": marked,
+        "totals": total_by_currency(invoices),
+        "largest": biggest["number"] if biggest else None,
+        "review": needs_review(invoices),
+        "overdue": overdue(invoices, today),
+    }
+
+
+if __name__ == "__main__":
+    everything = fetch_invoices(TOKEN)
+    print("invoices on the API:", len(everything))
+    print("vendor totals:", vendor_totals(normalise_all(everything))[:3])
+    print("tags:", tag_counts(normalise_all(everything)))
+    report = run_sync(TOKEN, date(2026, 3, 4))
+    print("\n".join(report_lines(report)))
+    print("overdue:", report["overdue"])
+    print("ledger rows:", len(LEDGER), "| still approved:", len(fetch_invoices(TOKEN, status="approved")))
+===HELPERS===
+requests (the real library)
+    Calls go to this drill's fake vendor API. Nothing leaves the page.
+BASE, TOKEN
+    "https://vendor.example.test/api" and a valid token. Every request needs "Authorization: Bearer <TOKEN>" (else 401).
+GET /invoices               -> 200 {"data": [...], "page": N, "total_pages": P, "total": T}
+                               query parameters: page (from 1), per_page (default 5, capped at 10 without an error), status
+GET /invoices/<id>          -> 200 with the invoice, or 404
+PATCH /invoices/<id>        -> 200 with the updated invoice; JSON body {"status": ...}. PATCH on /invoices itself answers 405.
+POST /ledger/entries        -> 201 {"accepted": n, "ids": ["1", "2", ...]}; JSON body {"entries": [...]}, at most 4 entries.
+                               413 for more than 4, 422 for an empty list or an entry with a missing or wrongly typed field.
+INVOICES
+    The API's data: {id: invoice}, 13 invoices. A raw invoice looks like
+    {"id": 2, "number": "INV-0002", "vendor": "Bolt Hardware", "amount": "1,250.00", "currency": "USD",
+     "status": "approved", "due": "2026-03-03", "tags": None}. 11 are approved, one is paid, one is a draft.
+LEDGER
+    Every entry the fake ledger has stored, in order.
+mockhttp.calls
+    The requests received so far. After a call, look at mockhttp.calls[-1].method, .url, .json.
+===TESTS===
+_APPROVED = [1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 13]
+
+
+def _approved():
+    return normalise_all(fetch_invoices(TOKEN, status="approved"))
+
+
+def test_fetch_follows_every_page():
+    got = [raw["id"] for raw in fetch_invoices(TOKEN)]
+    assert got == list(range(1, 14)), "fetch_invoices(TOKEN) should return all 13 invoices, got ids %r" % (got,)
+
+
+def test_fetch_approved_only():
+    got = [raw["id"] for raw in fetch_invoices(TOKEN, status="approved")]
+    assert got == _APPROVED, "expected the 11 approved invoices, got ids %r" % (got,)
+
+
+def test_normalise_types():
+    record = normalise(INVOICES[2])
+    assert record["amount_cents"] == 125000 and record["due"] == date(2026, 3, 3), "amount or due date is off: %r" % (record,)
+    assert record["tags"] == [], "an invoice the API sends with tags null should get an empty list, got %r" % (record["tags"],)
+
+
+def test_tags():
+    records = normalise_all(INVOICES.values())
+    assert tag_counts(records) == {"office": 1, "cloud": 2, "recurring": 2, "tools": 2, "events": 1, "freight": 1, "design": 1}, "tag counts are off"
+    assert has_tag(records[3], "cloud") and not has_tag(records[1], "cloud"), "has_tag is off"
+
+
+def test_post_entries_returns_ids():
+    got = post_entries(TOKEN, [to_entry(normalise(INVOICES[1])), to_entry(normalise(INVOICES[2]))])
+    assert got == ["1", "2"] and len(LEDGER) == 2, "two entries should be stored and their ids returned, got %r" % (got,)
+
+
+def test_post_entries_raises_when_rejected():
+    bad = dict(to_entry(normalise(INVOICES[1])), amount_cents="12550")
+    try:
+        post_entries(TOKEN, [bad])
+    except RuntimeError as error:
+        assert "amount_cents" in str(error), "the ledger's message should be in the error: %s" % error
+        return
+    assert False, "a batch the ledger rejects (422) should raise RuntimeError"
+
+
+def test_sync_sends_every_entry_in_batches():
+    entries = [to_entry(invoice) for invoice in _approved()]
+    stored = sync_to_ledger(TOKEN, entries)
+    assert stored == [str(i) for i in _APPROVED], "every approved invoice should be stored, in order; got %r" % (stored,)
+    sizes = [len(call.json["entries"]) for call in mockhttp.calls if call.method == "POST"]
+    assert sizes == [4, 4, 3], "expected batches of 4, 4 and 3, got %r" % (sizes,)
+
+
+def test_mark_synced():
+    assert mark_synced(TOKEN, 4)["status"] == "synced" and INVOICES[4]["status"] == "synced", "invoice 4 should now be synced on the API"
+
+
+def test_mark_all_synced_matches_ledger_ids():
+    records = _approved()
+    assert mark_all_synced(TOKEN, records, ["1", "2", "9"]) == 3, "three stored ids should mean three invoices marked"
+    assert [i for i in INVOICES if INVOICES[i]["status"] == "synced"] == [1, 2, 9], "invoices 1, 2 and 9 should be synced"
+
+
+def test_largest_invoice_is_a_record():
+    got = largest_invoice(_approved())
+    assert isinstance(got, dict) and got["number"] == "INV-0013", "expected the INV-0013 record, got %r" % (got,)
+    assert largest_invoice([]) is None, "an empty list should give None"
+
+
+def test_run_sync_report():
+    report = run_sync(TOKEN, date(2026, 3, 4))
+    assert (report["fetched"], report["stored"], report["marked"]) == (11, 11, 11), "counts are off: %r" % (report,)
+    assert report["totals"] == {"USD": 605088, "CAD": 31025} and report["largest"] == "INV-0013", "totals or largest are off: %r" % (report,)
+    assert len(LEDGER) == 11 and fetch_invoices(TOKEN, status="approved") == [], "all 11 should be in the ledger and none left approved"
+
+
+def test_review_overdue_and_vendor_totals():
+    records = normalise_all(INVOICES.values())
+    assert needs_review(records) == ["INV-0002", "INV-0010", "INV-0013"], "needs_review is off"
+    assert overdue(records, date(2026, 3, 4)) == ["INV-0004", "INV-0001", "INV-0008", "INV-0002"], "overdue is off: %r" % (overdue(records, date(2026, 3, 4)),)
+    assert vendor_totals(records)[0] == ("Delta Freight", 235100) and get_invoice(TOKEN, 99) is None, "vendor_totals or get_invoice is off"
+===REVIEW===
+purpose: A sync job between two systems: it pages through a vendor's invoice API, converts each invoice into a typed record, posts the approved ones to an accounting ledger in batches of four, marks the stored ones as synced and returns a report.
+better: Make the job safe to run twice: skip invoices already in the ledger or send an idempotency key, because a crash between posting and marking would post them again.
+better: Convert and validate in one place (normalise) and give the record a real type, such as a dataclass, so ids, cents and dates cannot drift back to strings.
+better: Use one requests.Session with a timeout and a single helper that checks the status of every response.
+better: Mark invoices in one bulk call if the API has one, and add tests at the batch and page boundaries (0, 4, 5, 10 and 11 invoices).
+===BUG===
+type: pagination
+summary: stops when a page is shorter than the per_page it asked for
+runtime: The code asks for 20 rows a page but the API caps a page at 10. The first page comes back with 10 rows, 10 < 20 is true, and the loop breaks. fetch_invoices(TOKEN) returns 10 of the 13 invoices and the approved filter returns 10 of 11. No exception.
+explain: The number of rows on a page says nothing reliable about whether more pages exist. The response carries total_pages, so the loop should stop when page reaches it.
+---find---
+        if len(body["data"]) < PER_PAGE:
+---replace---
+        if page >= body["total_pages"]:
+===BUG===
+type: types
+summary: tags stays None when the API sends null
+runtime: Invoice 2 arrives with "tags": null and normalise copies the None through. tag_counts then runs "for tag in None" and raises TypeError: 'NoneType' object is not iterable, and has_tag raises TypeError: argument of type 'NoneType' is not iterable.
+explain: The docstring promises that tags is always a list. JSON null becomes None in Python, so the conversion needs "or []" at the one place records are built.
+---find---
+        "tags": raw["tags"],
+---replace---
+        "tags": raw["tags"] or [],
+===BUG===
+type: docstring_contract
+summary: returns the largest amount, not the invoice record
+runtime: max() runs over a generator of amounts, so the function returns the integer 180000. run_sync then evaluates biggest["number"] and raises TypeError: 'int' object is not subscriptable.
+explain: The docstring promises the whole record. max() has to run over the invoices with a key: max(invoices, key=...).
+---find---
+    return max(invoice["amount_cents"] for invoice in invoices)
+---replace---
+    return max(invoices, key=lambda invoice: invoice["amount_cents"])
+===BUG===
+type: api_calls
+summary: never checks the ledger's status code
+runtime: When the ledger rejects a batch with 422, the body is {"error": ...}. .get("ids", []) finds no ids and the function returns [] as if nothing had been asked for. No RuntimeError is raised, so the caller cannot tell a rejected batch from an empty one.
+explain: The docstring says anything other than 201 raises RuntimeError with the ledger's message. The status has to be checked before the body is trusted.
+---find---
+    return resp.json().get("ids", [])
+---replace---
+    if resp.status_code != 201:
+        raise RuntimeError("ledger rejected the batch: %s" % resp.json().get("error"))
+    return resp.json()["ids"]
+===BUG===
+type: batching
+summary: the batch loop starts at index 1 and skips the first entry
+runtime: range(1, len(entries), 4) yields 1, 5 and 9, so the batches are entries[1:5], [5:9] and [9:11]. Entry 0 (invoice 1) is never sent. With 11 entries the ledger stores 10, in batches of 4, 4 and 2. No exception.
+explain: The first batch has to start at index 0. range(0, len(entries), MAX_ENTRIES) gives 0, 4 and 8.
+---find---
+    for start in range(1, len(entries), MAX_ENTRIES):
+---replace---
+    for start in range(0, len(entries), MAX_ENTRIES):
+===BUG===
+type: api_calls
+summary: sends the invoice id in the body instead of the URL
+runtime: The request goes to PATCH /invoices with {"id": 4, "status": "synced"}. The collection URL does not accept PATCH, the API answers 405, and raise_for_status() raises requests.HTTPError: 405 Client Error. No invoice changes status.
+explain: A REST API identifies the resource in the path: PATCH /invoices/4. The body carries only the fields to change.
+---find---
+    resp = requests.patch(BASE + "/invoices", headers=auth_headers(token), json={"id": invoice_id, "status": "synced"})
+---replace---
+    resp = requests.patch("%s/invoices/%d" % (BASE, invoice_id), headers=auth_headers(token), json={"status": "synced"})
+===BUG===
+type: types
+summary: looks for an int id in a list of string ids
+runtime: stored_ids is ["1", "2", "3", ...] because the ledger sends ids as strings, while invoice["id"] is the int 1. 1 in ["1", "2"] is False, so no invoice is ever marked. mark_all_synced returns 0 and every invoice stays "approved". No exception.
+explain: 1 and "1" are different values in Python, and "in" does not convert. Compare like with like: str(invoice["id"]) in stored_ids.
+---find---
+        if invoice["id"] in stored_ids:
+---replace---
+        if str(invoice["id"]) in stored_ids:
+===END===

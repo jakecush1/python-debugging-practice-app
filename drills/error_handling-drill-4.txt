@@ -1,0 +1,65 @@
+===META===
+topic: error_handling
+level: drill
+try: int("80a")
+===TITLE===
+Read the port from a config
+===TASK===
+load_port(config) should return the configured port, fall back to 8080 only when the key is missing, and raise ValueError for a port that is not a number.
+===SETUP===
+CONFIGS = [{"host": "a.test", "port": "9000"}, {"host": "b.test"}, {"host": "c.test", "port": "80a"}]
+
+
+def reset():
+    pass
+===CODE===
+def load_port(config):
+    """Return the port number from a config dict.
+
+    A config without a "port" key gets the default, 8080. A port that is
+    present but is not a whole number raises ValueError.
+    """
+    try:
+        return int(config["port"])
+    except Exception:
+        return 8080
+    except ValueError:
+        raise ValueError("bad port: %r" % (config["port"],))
+
+
+if __name__ == "__main__":
+    print("ports:", [load_port(config) for config in CONFIGS[:2]])
+    try:
+        print("mistyped port ->", load_port(CONFIGS[2]))
+    except ValueError as error:
+        print("mistyped port -> rejected:", error)
+===HELPERS===
+CONFIGS
+    Three sample configs: one with port "9000", one with no port key, and one with the mistyped port "80a".
+===TESTS===
+def test_port_and_default():
+    assert load_port({"port": "9000"}) == 9000 and load_port({}) == 8080, "9000 should be read and a missing key should give 8080"
+
+
+def test_bad_port_raises():
+    try:
+        got = load_port({"port": "80a"})
+    except ValueError as error:
+        assert "80a" in str(error), "the message should show the bad value: %s" % error
+        return
+    assert False, "a port of '80a' should raise ValueError, but the function returned %r" % (got,)
+===BUG===
+summary: the broad handler comes first, so the ValueError handler never runs
+runtime: int("80a") raises ValueError. Python tries the except clauses from top to bottom and ValueError is an Exception, so the first clause takes it and returns 8080. The second clause can never be reached. A mistyped port silently becomes the default. No exception.
+explain: Handlers are matched in order, and a parent class catches its children. Name the specific cases, most specific first: KeyError for a missing key, then ValueError for a bad number.
+---find---
+    except Exception:
+        return 8080
+    except ValueError:
+        raise ValueError("bad port: %r" % (config["port"],))
+---replace---
+    except KeyError:
+        return 8080
+    except ValueError:
+        raise ValueError("bad port: %r" % (config["port"],))
+===END===

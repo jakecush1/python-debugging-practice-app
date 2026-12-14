@@ -1,0 +1,73 @@
+===META===
+topic: pagination
+level: drill
+try: get_messages("4")
+===TITLE===
+Read the whole inbox
+===TASK===
+fetch_all_messages() should return all 11 messages by following the API's cursor from page to page.
+===SETUP===
+ITEMS = ["msg-%02d" % n for n in range(1, 12)]
+CALLS = {"n": 0}
+
+
+def reset():
+    CALLS["n"] = 0
+
+
+def get_messages(cursor=None, limit=4):
+    CALLS["n"] += 1
+    if CALLS["n"] > 50:
+        raise RuntimeError("get_messages called more than 50 times (infinite loop?)")
+    start = 0 if cursor is None else int(cursor)
+    following = start + limit
+    return {"messages": ITEMS[start:following], "next_cursor": str(following) if following < len(ITEMS) else None}
+===CODE===
+def fetch_all_messages():
+    """Return every message, oldest first.
+
+    get_messages(cursor) returns {"messages": [...], "next_cursor": ...}.
+    Pass next_cursor back to get the following page; it is None on the last page.
+    """
+    messages = []
+    cursor = None
+    while True:
+        page = get_messages(cursor)
+        messages.extend(page["messages"])
+        if page["next_cursor"] is None:
+            break
+    return messages
+
+
+if __name__ == "__main__":
+    messages = fetch_all_messages()
+    print(len(messages), "messages, last is", messages[-1], "in", CALLS["n"], "calls")
+===HELPERS===
+get_messages(cursor=None, limit=4) -> {"messages": [...], "next_cursor": "4" or None}
+    Fake inbox API. Without a cursor it returns the first 4 messages. next_cursor is the value to pass in for the
+    following page, and None when there is nothing after this page.
+ITEMS
+    The 11 messages on the server, "msg-01" to "msg-11".
+CALLS
+    {"n": how many times get_messages has been called}. More than 50 calls raises RuntimeError.
+===TESTS===
+def test_every_message_once():
+    got = fetch_all_messages()
+    assert got == ITEMS, "expected msg-01 to msg-11 once each, got %d: %r" % (len(got), got[:6])
+
+
+def test_three_calls_are_enough():
+    fetch_all_messages()
+    assert CALLS["n"] == 3, "11 messages at 4 a page should take 3 calls, took %d" % CALLS["n"]
+===BUG===
+summary: the cursor is never updated, so every call asks for the first page
+runtime: cursor stays None for the whole loop. Each call returns msg-01 to msg-04 with next_cursor "4", which is not None, so the loop goes round again and asks for the same page. It ends only when the fake API raises RuntimeError: get_messages called more than 50 times (infinite loop?).
+explain: The loop reads next_cursor to decide whether to stop but never stores it. After the check, the cursor has to move on: cursor = page["next_cursor"].
+---find---
+        if page["next_cursor"] is None:
+            break
+---replace---
+        if page["next_cursor"] is None:
+            break
+        cursor = page["next_cursor"]
+===END===

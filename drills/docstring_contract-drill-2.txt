@@ -1,0 +1,57 @@
+===META===
+topic: docstring_contract
+level: drill
+try: clean_tags(TAGS)
+===TITLE===
+Tidy a list of tags
+===TASK===
+clean_tags(tags) should return the tags lower-cased, without repeats and sorted A to Z, so that tag_line() can join them.
+===SETUP===
+TAGS = ["Python", "api", "API", "debugging", "python", "Batching"]
+
+
+def reset():
+    pass
+===CODE===
+def clean_tags(tags):
+    """Return the tags lower-cased, without repeats, sorted A to Z.
+
+    The result is a new list; the list passed in is not changed.
+    """
+    unique = list({tag.lower() for tag in tags})
+    return unique.sort()
+
+
+def tag_line(tags):
+    """Return the cleaned tags as one line, such as "api, python"."""
+    return ", ".join(clean_tags(tags))
+
+
+if __name__ == "__main__":
+    print("cleaned:", clean_tags(TAGS))
+    print("line:", tag_line(TAGS))
+===HELPERS===
+TAGS
+    Sample input: ["Python", "api", "API", "debugging", "python", "Batching"]. Cleaned, that is four tags.
+===TESTS===
+def test_clean_tags():
+    assert clean_tags(TAGS) == ["api", "batching", "debugging", "python"], "expected four sorted tags, got %r" % (clean_tags(TAGS),)
+
+
+def test_tag_line():
+    assert tag_line(["b", "A", "a"]) == "a, b", "tag_line is off"
+
+
+def test_input_is_not_changed():
+    tags = ["B", "a"]
+    clean_tags(tags)
+    assert tags == ["B", "a"], "the list passed in should be left alone"
+===BUG===
+summary: returns the result of list.sort(), which is None
+runtime: sort() sorts the list in place and returns None, so clean_tags() returns None. The demo prints "cleaned: None", and tag_line() then raises TypeError: can only join an iterable.
+explain: list.sort() changes the list and gives nothing back. To return a sorted list, use sorted(unique), or sort first and return the list on the next line.
+---find---
+    return unique.sort()
+---replace---
+    return sorted(unique)
+===END===

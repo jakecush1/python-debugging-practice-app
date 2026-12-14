@@ -1,0 +1,56 @@
+===META===
+topic: dates_times
+level: drill
+try: datetime.strptime("2026-03-14", "%Y-%M-%d")
+===TITLE===
+Days until a deadline
+===TASK===
+parse_day("2026-03-14") should return 14 March 2026, so that days_until() counts the days to the deadline correctly.
+===SETUP===
+from datetime import date
+
+TODAY = date(2026, 3, 1)
+
+
+def reset():
+    pass
+===CODE===
+from datetime import datetime
+
+
+def parse_day(text):
+    """Parse a date written as year-month-day, such as "2026-03-14", into a datetime.date."""
+    return datetime.strptime(text, "%Y-%M-%d").date()
+
+
+def days_until(text, today):
+    """Return the number of days from today to the date in text (negative when it has passed)."""
+    return (parse_day(text) - today).days
+
+
+if __name__ == "__main__":
+    print("deadline:", parse_day("2026-03-14"))
+    print("days left:", days_until("2026-03-14", TODAY))
+===HELPERS===
+TODAY
+    date(2026, 3, 1), the day the sample run pretends it is.
+datetime.strptime(text, format)
+    Parses text according to format codes: %Y year, %m month, %d day, %H hour, %M minute, %S second.
+===TESTS===
+def test_parse_day():
+    assert parse_day("2026-03-14") == date(2026, 3, 14), "expected 14 March 2026, got %r" % (parse_day("2026-03-14"),)
+    assert parse_day("2025-12-31") == date(2025, 12, 31), "expected 31 December 2025"
+
+
+def test_days_until():
+    assert days_until("2026-03-14", TODAY) == 13, "from 1 March to 14 March is 13 days, got %r" % (days_until("2026-03-14", TODAY),)
+    assert days_until("2026-02-27", TODAY) == -2, "27 February was 2 days ago"
+===BUG===
+summary: %M is minutes; the month code is %m
+runtime: The format reads the middle "03" as minutes. No month is parsed at all, so strptime uses its default of January: parse_day("2026-03-14") returns 14 January 2026, and days_until() says the deadline passed 46 days ago. No exception.
+explain: Format codes are case-sensitive: %m is the month, %M the minute (and %d the day, %H the hour). The format for year-month-day is "%Y-%m-%d".
+---find---
+    return datetime.strptime(text, "%Y-%M-%d").date()
+---replace---
+    return datetime.strptime(text, "%Y-%m-%d").date()
+===END===

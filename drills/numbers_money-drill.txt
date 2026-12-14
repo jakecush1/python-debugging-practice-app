@@ -1,0 +1,56 @@
+===META===
+topic: numbers_money
+level: drill
+try: 19.99 * 100
+===TITLE===
+Dollars to cents
+===TASK===
+to_cents(amount) should turn a price such as 19.99 into exactly 1999 cents, so that basket_total() adds up to the cent.
+===SETUP===
+PRICES = [19.99, 4.35, 0.07, 100.0]
+
+
+def reset():
+    pass
+===CODE===
+def to_cents(amount):
+    """Convert a price in dollars, such as 19.99, to a whole number of cents (1999)."""
+    return int(amount * 100)
+
+
+def basket_total(prices):
+    """Return the total of the prices in cents."""
+    return sum(to_cents(price) for price in prices)
+
+
+def as_dollars(cents):
+    """Format a number of cents as text, such as "124.41"."""
+    return "%d.%02d" % (cents // 100, cents % 100)
+
+
+if __name__ == "__main__":
+    print("in cents:", [to_cents(price) for price in PRICES])
+    print("total:", as_dollars(basket_total(PRICES)))
+===HELPERS===
+PRICES
+    Sample input: [19.99, 4.35, 0.07, 100.0]. In cents that is 1999, 435, 7 and 10000, which add up to 12441.
+===TESTS===
+def test_to_cents_is_exact():
+    assert [to_cents(price) for price in PRICES] == [1999, 435, 7, 10000], "expected 1999, 435, 7, 10000, got %r" % ([to_cents(price) for price in PRICES],)
+
+
+def test_basket_total():
+    assert basket_total(PRICES) == 12441 and as_dollars(basket_total(PRICES)) == "124.41", "the basket should total 124.41, got %s" % as_dollars(basket_total(PRICES))
+
+
+def test_whole_dollars():
+    assert to_cents(5) == 500 and to_cents(0) == 0, "whole amounts are off"
+===BUG===
+summary: int() cuts off a product that is a hair below the whole number
+runtime: 19.99 cannot be stored exactly in binary, and 19.99 * 100 comes out as 1998.9999999999998. int() drops everything after the point, giving 1998. 4.35 becomes 434 the same way. The basket totals 124.39 where 124.41 is right. No exception.
+explain: int() truncates toward zero; it does not round. For money, round to the nearest cent: round(amount * 100).
+---find---
+    return int(amount * 100)
+---replace---
+    return round(amount * 100)
+===END===

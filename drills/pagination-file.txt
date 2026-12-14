@@ -1,0 +1,142 @@
+===META===
+topic: pagination
+level: file
+try: get_rows(40, 20)
+===TITLE===
+Audit log export
+===TASK===
+export_summary() should count all 47 audit events and list the ids of the 5 most recent ones.
+===SETUP===
+EVENTS = [{"id": i, "actor": "user%d" % (i % 4), "action": ["login", "edit", "delete"][i % 3]} for i in range(1, 48)]
+MAX_LIMIT = 20
+_calls = {"get_rows": 0}
+
+
+def reset():
+    _calls["get_rows"] = 0
+
+
+def get_rows(offset, limit):
+    _calls["get_rows"] += 1
+    if _calls["get_rows"] > 200:
+        raise RuntimeError("get_rows called too many times (infinite loop?)")
+    for name, value in (("offset", offset), ("limit", limit)):
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError("%s must be an int, got %r" % (name, value))
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+    if not 1 <= limit <= MAX_LIMIT:
+        raise ValueError("limit must be between 1 and %d" % MAX_LIMIT)
+    return {"rows": [dict(e) for e in EVENTS[offset:offset + limit]], "total": len(EVENTS)}
+===CODE===
+"""Export the audit log from the paginated events API."""
+
+PAGE_SIZE = 20
+
+
+def fetch_events():
+    """Return every event from get_rows, in id order.
+
+    get_rows(offset, limit) returns {"rows": [...], "total": N}.
+    offset is 0-based and limit may be at most 20.
+    """
+    events = []
+    offset = 0
+    while True:
+        page = get_rows(offset, PAGE_SIZE)
+        events.extend(page["rows"])
+        offset += PAGE_SIZE + 1
+        if offset >= page["total"]:
+            break
+    return events
+
+
+def last_events(events, n):
+    """Return the n most recent events, oldest first.
+
+    The most recent events are at the end of the list. Returns the whole
+    list if it has fewer than n events, and [] when n is 0.
+    """
+    if n == 0:
+        return []
+    return events[-n + 1:]
+
+
+def count_by_action(events):
+    """Return a dict mapping each action to the number of events with it."""
+    counts = {}
+    for event in events:
+        counts[event["action"]] = counts.get(event["action"], 0) + 1
+    return counts
+
+
+def export_summary():
+    """Return {"total": N, "by_action": {...}, "latest_ids": [...]}.
+
+    latest_ids holds the ids of the 5 most recent events, oldest first.
+    """
+    events = fetch_events()
+    return {
+        "total": len(events),
+        "by_action": count_by_action(events),
+        "latest_ids": [event["id"] for event in last_events(events, 5)],
+    }
+
+
+if __name__ == "__main__":
+    summary = export_summary()
+    print("total:", summary["total"])
+    print("by action:", summary["by_action"])
+    print("latest ids:", summary["latest_ids"])
+===HELPERS===
+get_rows(offset, limit) -> {"rows": [...], "total": N}
+    One slice of the audit log from the fake API. offset is 0-based; limit must be 1 to MAX_LIMIT (20).
+    Raises ValueError for anything else. Example: get_rows(40, 20)["rows"] is the last 7 events.
+EVENTS
+    The 47 events on the server, ids 1 to 47, each {"id": int, "actor": str, "action": "login" | "edit" | "delete"}.
+MAX_LIMIT
+    20, the largest limit the API accepts.
+===TESTS===
+def test_fetches_every_event():
+    ids = [e["id"] for e in fetch_events()]
+    assert ids == list(range(1, 48)), "expected ids 1..47 with none missing, got %d events" % len(ids)
+
+
+def test_one_request_per_page():
+    fetch_events()
+    assert _calls["get_rows"] == 3, "47 events at 20 per page should take 3 requests, made %d" % _calls["get_rows"]
+
+
+def test_last_three():
+    assert last_events(list(range(10)), 3) == [7, 8, 9], "expected the last 3 items, got %r" % (last_events(list(range(10)), 3),)
+
+
+def test_last_one():
+    assert last_events(list(range(10)), 1) == [9], "expected just the last item, got %r" % (last_events(list(range(10)), 1),)
+
+
+def test_short_list_and_zero():
+    assert last_events([1, 2], 5) == [1, 2], "a short list should come back whole"
+    assert last_events([1, 2], 0) == [], "n == 0 should give []"
+
+
+def test_summary():
+    s = export_summary()
+    assert s["total"] == 47 and s["latest_ids"] == [43, 44, 45, 46, 47], "summary total or latest ids are off: %r" % ((s["total"], s["latest_ids"]),)
+===BUG===
+summary: offset advances by one more than the page size
+runtime: The requests go out at offsets 0, 21 and 42, so the events at index 20 and 41 (ids 21 and 42) are never fetched. fetch_events returns 45 events instead of 47. No exception.
+explain: Each page holds PAGE_SIZE rows, so the next page starts exactly PAGE_SIZE further on. The extra + 1 skips one row at every page boundary.
+---find---
+        offset += PAGE_SIZE + 1
+---replace---
+        offset += PAGE_SIZE
+===BUG===
+summary: slice keeps n - 1 items instead of n
+runtime: last_events(events, 5) evaluates events[-4:] and returns 4 events, so latest_ids has 4 ids. With n == 1 the slice is events[0:], which returns the whole list.
+explain: A negative slice start already counts from the end: the last n items are events[-n:]. Adding 1 moves the start one place to the right.
+---find---
+    return events[-n + 1:]
+---replace---
+    return events[-n:]
+===END===

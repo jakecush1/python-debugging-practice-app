@@ -1,0 +1,77 @@
+===META===
+topic: pagination
+level: drill
+try: get_page(3)
+===TITLE===
+Fetch every user
+===TASK===
+fetch_all_users() should return all 25 users from the paginated /users API, in id order.
+===SETUP===
+USERS = [{"id": i, "name": "user%d" % i} for i in range(1, 26)]
+PAGE_SIZE = 10
+_calls = {"get_page": 0}
+
+
+def reset():
+    _calls["get_page"] = 0
+
+
+def get_page(page):
+    _calls["get_page"] += 1
+    if _calls["get_page"] > 200:
+        raise RuntimeError("get_page called too many times (infinite loop?)")
+    if not isinstance(page, int) or isinstance(page, bool) or page < 1:
+        raise ValueError("page must be an int >= 1, got %r" % (page,))
+    total_pages = -(-len(USERS) // PAGE_SIZE)
+    start = (page - 1) * PAGE_SIZE
+    return {"items": USERS[start:start + PAGE_SIZE], "total_pages": total_pages}
+===CODE===
+def fetch_all_users():
+    """Return every user from the paginated /users API, in id order.
+
+    get_page(page) returns {"items": [...], "total_pages": N}.
+    Pages start at 1.
+    """
+    users = []
+    page = 1
+    while True:
+        data = get_page(page)
+        users.extend(data["items"])
+        if page >= data["total_pages"] - 1:
+            break
+        page += 1
+    return users
+
+
+if __name__ == "__main__":
+    users = fetch_all_users()
+    print(f"fetched {len(users)} users, last id = {users[-1]['id']}")
+===HELPERS===
+get_page(page) -> {"items": [...], "total_pages": N}
+    One page of users from the fake /users API. Pages start at 1 and hold up to 10 users.
+    Raises ValueError for a page below 1.
+USERS
+    The 25 users on the server, each {"id": int, "name": str}. Print it to compare.
+===TESTS===
+def test_returns_every_user():
+    users = fetch_all_users()
+    assert len(users) == 25, "expected 25 users, got %d" % len(users)
+
+
+def test_in_order_without_duplicates():
+    ids = [u["id"] for u in fetch_all_users()]
+    assert ids == list(range(1, 26)), "expected ids 1..25 in order with no duplicates"
+
+
+def test_one_request_per_page():
+    fetch_all_users()
+    assert _calls["get_page"] == 3, "expected 3 requests (one per page), made %d" % _calls["get_page"]
+===BUG===
+summary: stops one page early
+runtime: There are 3 pages of 10, 10 and 5 users. After page 2 the test 2 >= 3 - 1 is true, so the loop breaks and page 3 is never requested. No exception: the function silently returns 20 of 25 users and the last id is 20.
+explain: Pages are 1-based, so the last page number equals total_pages. Subtracting 1 treats the page number like a 0-based index.
+---find---
+        if page >= data["total_pages"] - 1:
+---replace---
+        if page >= data["total_pages"]:
+===END===

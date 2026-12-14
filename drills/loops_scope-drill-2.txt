@@ -1,0 +1,62 @@
+===META===
+topic: loops_scope
+level: drill
+try: [order["status"] for order in get_orders()]
+===TITLE===
+Drop the cancelled orders
+===TASK===
+drop_cancelled(orders) should remove every cancelled order from the list it is given, including ones that sit next to each other.
+===SETUP===
+_ORDERS = [("o-1", "paid"), ("o-2", "cancelled"), ("o-3", "cancelled"), ("o-4", "paid"), ("o-5", "cancelled"), ("o-6", "paid")]
+
+
+def reset():
+    pass
+
+
+def get_orders():
+    return [{"id": order_id, "status": status} for order_id, status in _ORDERS]
+===CODE===
+def drop_cancelled(orders):
+    """Remove the cancelled orders from the list, in place, and return the list."""
+    for order in orders:
+        if order["status"] == "cancelled":
+            orders.remove(order)
+    return orders
+
+
+def open_ids(orders):
+    """Return the ids of the orders that are left after dropping the cancelled ones."""
+    return [order["id"] for order in drop_cancelled(orders)]
+
+
+if __name__ == "__main__":
+    orders = get_orders()
+    print("left:", open_ids(orders))
+    print("statuses:", [order["status"] for order in orders])
+===HELPERS===
+get_orders() -> list of orders
+    A fresh list of six orders like {"id": "o-2", "status": "cancelled"}. o-2 and o-3 are both cancelled and sit
+    next to each other; o-5 is cancelled too.
+===TESTS===
+def test_all_cancelled_orders_go():
+    assert open_ids(get_orders()) == ["o-1", "o-4", "o-6"], "three paid orders should be left, got %r" % (open_ids(get_orders()),)
+
+
+def test_changes_the_list_in_place():
+    orders = get_orders()
+    assert drop_cancelled(orders) is orders and len(orders) == 3, "the same list should come back with 3 orders in it"
+
+
+def test_nothing_to_drop():
+    orders = [{"id": "o-1", "status": "paid"}]
+    assert drop_cancelled(orders) == [{"id": "o-1", "status": "paid"}], "a list with no cancelled orders is unchanged"
+===BUG===
+summary: removes items from the list it is looping over
+runtime: When o-2 is removed, everything after it moves one place to the left, and the loop's next step lands on o-4: o-3 is never examined. The function returns o-1, o-3, o-4 and o-6, with the cancelled o-3 still in the list. No exception.
+explain: A for loop walks the list by position, so removing an item makes it skip the next one. Loop over a copy and remove from the original: for order in list(orders).
+---find---
+    for order in orders:
+---replace---
+    for order in list(orders):
+===END===

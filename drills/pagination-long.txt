@@ -1,0 +1,384 @@
+===META===
+topic: pagination
+level: long
+try: list_orders(cursor="c50", limit=25)
+===TITLE===
+Nightly order export
+===TASK===
+run_export() should fetch all 57 orders and their line items and build the paged export report.
+===SETUP===
+import math
+
+ORDERS = [{"id": 1000 + i, "customer": "c%02d" % (i % 7), "total": 10 + (i * 7) % 90,
+           "status": ["paid", "paid", "refunded", "pending"][i % 4]} for i in range(57)]
+ITEMS = {o["id"]: [{"sku": "S%d" % (k + 1), "qty": 1 + (o["id"] + k) % 3} for k in range(o["id"] % 6)] for o in ORDERS}
+MAX_PAGE = 25
+ITEMS_PER_PAGE = 2
+_calls = {"list_orders": 0, "get_items": 0}
+
+
+def reset():
+    for key in _calls:
+        _calls[key] = 0
+
+
+def _count(name):
+    _calls[name] += 1
+    if _calls[name] > 200:
+        raise RuntimeError("%s called too many times (infinite loop?)" % name)
+
+
+def list_orders(cursor=None, limit=25):
+    _count("list_orders")
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_PAGE:
+        raise ValueError("limit must be an int between 1 and %d" % MAX_PAGE)
+    if cursor is None:
+        start = 0
+    elif isinstance(cursor, str) and cursor[:1] == "c" and cursor[1:].isdigit():
+        start = int(cursor[1:])
+    else:
+        raise ValueError("bad cursor: %r" % (cursor,))
+    end = start + limit
+    return {"orders": [dict(o) for o in ORDERS[start:end]], "next_cursor": ("c%d" % end) if end < len(ORDERS) else None}
+
+
+def get_items(order_id, page):
+    _count("get_items")
+    if order_id not in ITEMS:
+        raise LookupError("no such order: %r" % (order_id,))
+    items = ITEMS[order_id]
+    pages = max(1, math.ceil(len(items) / ITEMS_PER_PAGE))
+    if not isinstance(page, int) or isinstance(page, bool) or not 1 <= page <= pages:
+        raise ValueError("page must be between 1 and %d, got %r" % (pages, page))
+    start = (page - 1) * ITEMS_PER_PAGE
+    return {"items": [dict(i) for i in items[start:start + ITEMS_PER_PAGE]], "page": page, "pages": pages}
+===CODE===
+"""Nightly order export.
+
+Pulls every order and its line items from the shop API, then builds the
+pages of the export report and the list of export files.
+"""
+
+PAGE_LIMIT = 25
+REPORT_ROWS = 10
+
+
+def fetch_orders(limit=PAGE_LIMIT):
+    """Return every order from the shop API, in id order.
+
+    list_orders(cursor=None, limit=25) returns
+    {"orders": [...], "next_cursor": "c25"}. Pass next_cursor back to get
+    the following page. next_cursor is None on the last page.
+    """
+    orders = []
+    cursor = None
+    while True:
+        page = list_orders(cursor=cursor, limit=limit)
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+        orders.extend(page["orders"])
+    return orders
+
+
+def fetch_items(order_id):
+    """Return every line item of one order.
+
+    get_items(order_id, page) returns {"items": [...], "page": page,
+    "pages": P}. Pages are numbered from 1 to P and hold 2 items each.
+    """
+    first = get_items(order_id, 1)
+    items = list(first["items"])
+    for page in range(2, first["pages"]):
+        items.extend(get_items(order_id, page)["items"])
+    return items
+
+
+def item_count(order_id):
+    """Return the total quantity across the order's line items."""
+    return sum(item["qty"] for item in fetch_items(order_id))
+
+
+def items_for(orders):
+    """Return {order_id: total quantity} for the given orders."""
+    quantities = {}
+    for order in orders:
+        quantities[order["id"]] = item_count(order["id"])
+    return quantities
+
+
+def total_pages(count, per_page):
+    """Return how many pages are needed to show count rows.
+
+    A partly filled last page counts as a page. Zero rows need zero pages.
+    """
+    return count // per_page
+
+
+def page_slice(rows, page, per_page):
+    """Return the rows shown on the given report page.
+
+    Pages are numbered from 1. A page past the end returns [].
+    """
+    start = page * per_page
+    return rows[start:start + per_page]
+
+
+def window(rows, first, last):
+    """Return the rows from position first to position last, both inclusive.
+
+    Positions are 0-based: window(rows, 0, 2) returns the first three rows.
+    """
+    return rows[first:last]
+
+
+def status_counts(orders):
+    """Return a dict mapping each status to the number of orders with it."""
+    counts = {}
+    for order in orders:
+        status = order["status"]
+        counts[status] = counts.get(status, 1) + 1
+    return counts
+
+
+def paid_revenue(orders):
+    """Return the sum of the totals of the orders whose status is "paid"."""
+    return sum(order["total"] for order in orders if order["status"] == "paid")
+
+
+def customers(orders):
+    """Return the distinct customer ids, sorted."""
+    return sorted({order["customer"] for order in orders})
+
+
+def orders_by_customer(orders):
+    """Return a dict mapping each customer id to the list of their orders."""
+    grouped = {}
+    for order in orders:
+        grouped.setdefault(order["customer"], []).append(order)
+    return grouped
+
+
+def biggest_orders(orders, n):
+    """Return the n orders with the highest total, biggest first.
+
+    Orders with the same total keep the lower id first.
+    """
+    ranked = sorted(orders, key=lambda order: (-order["total"], order["id"]))
+    return ranked[:n]
+
+
+def resume_after(orders, last_id):
+    """Return the orders that come after the order with id last_id.
+
+    Used to restart an interrupted export. Returns every order when
+    last_id is None, and [] when last_id is the final order.
+    Raises ValueError if no order has that id.
+    """
+    if last_id is None:
+        return list(orders)
+    for index, order in enumerate(orders):
+        if order["id"] == last_id:
+            return orders[index + 1:]
+    raise ValueError("no order with id %r" % (last_id,))
+
+
+def split_files(orders, rows_per_file):
+    """Split the orders into consecutive lists of at most rows_per_file.
+
+    Each list becomes one export file. Returns [] for no orders.
+    """
+    files = []
+    for start in range(0, len(orders), rows_per_file):
+        files.append(orders[start:start + rows_per_file])
+    return files
+
+
+def file_names(orders, rows_per_file, prefix="orders"):
+    """Return the export file names, numbered from 1: orders-001.csv, ..."""
+    count = len(split_files(orders, rows_per_file))
+    return ["%s-%03d.csv" % (prefix, number) for number in range(1, count + 1)]
+
+
+def progress(done, total):
+    """Return a progress string such as "25/57 (43%)". A total of 0 gives "0/0"."""
+    if total == 0:
+        return "0/0"
+    return "%d/%d (%d%%)" % (done, total, done * 100 // total)
+
+
+def report_row(order):
+    """Return one line of the report for an order."""
+    return "%d  %-4s %-9s %4d" % (order["id"], order["customer"], order["status"], order["total"])
+
+
+def report_page(orders, page):
+    """Return the text lines for one page of the report.
+
+    Each page starts with a header line "page X of Y" followed by up to
+    REPORT_ROWS order rows.
+    """
+    pages = total_pages(len(orders), REPORT_ROWS)
+    lines = ["page %d of %d" % (page, pages)]
+    for order in page_slice(orders, page, REPORT_ROWS):
+        lines.append(report_row(order))
+    return lines
+
+
+def export_stats(orders):
+    """Return the headline numbers for the export as a dict."""
+    return {
+        "orders": len(orders),
+        "customers": len(customers(orders)),
+        "paid_revenue": paid_revenue(orders),
+        "by_status": status_counts(orders),
+        "report_pages": total_pages(len(orders), REPORT_ROWS),
+    }
+
+
+def run_export():
+    """Fetch everything and return (stats, first_page_lines, top_three)."""
+    orders = fetch_orders()
+    stats = export_stats(orders)
+    first_page = report_page(orders, 1)
+    top = biggest_orders(orders, 3)
+    return stats, first_page, top
+
+
+if __name__ == "__main__":
+    stats, first_page, top = run_export()
+    print("stats:", stats)
+    print("\n".join(first_page[:3]))
+    print("top three:", [order["id"] for order in top])
+    orders = fetch_orders()
+    print("progress:", progress(len(orders), len(ORDERS)))
+    print("rows 0 to 2:", [order["id"] for order in window(orders, 0, 2)])
+    print("item quantities:", items_for(orders[:6]))
+    print("files:", file_names(orders, 20))
+===HELPERS===
+list_orders(cursor=None, limit=25) -> {"orders": [...], "next_cursor": "c25" or None}
+    Cursor pagination. Call it with no cursor for the first page, then pass each next_cursor back in.
+    next_cursor is None on the last page. limit must be 1 to MAX_PAGE (25), else ValueError.
+get_items(order_id, page) -> {"items": [...], "page": page, "pages": P}
+    Page-number pagination, 2 items per page, pages numbered 1 to P. An order with no items still has P == 1.
+    Raises ValueError for a page outside 1..P and LookupError for an unknown order.
+ORDERS
+    The 57 orders on the server, ids 1000 to 1056:
+    {"id": 1000, "customer": "c00", "total": 10, "status": "paid" | "refunded" | "pending"}.
+ITEMS
+    {order_id: [{"sku": "S1", "qty": 2}, ...]}. Orders have 0 to 5 line items; ITEMS[1001] has 5.
+===TESTS===
+def test_fetch_orders_gets_every_order():
+    ids = [o["id"] for o in fetch_orders()]
+    assert ids == [o["id"] for o in ORDERS], "expected all %d orders in id order, got %d" % (len(ORDERS), len(ids))
+
+
+def test_fetch_orders_with_small_pages():
+    assert len(fetch_orders(limit=10)) == 57 and _calls["list_orders"] == 6, "57 orders at 10 per page should take 6 requests and return 57"
+
+
+def test_fetch_items_reads_every_page():
+    for order_id in (1000, 1001, 1002, 1004):
+        got = fetch_items(order_id)
+        assert got == ITEMS[order_id], "order %d has %d items but %d came back" % (order_id, len(ITEMS[order_id]), len(got))
+
+
+def test_total_pages():
+    assert total_pages(57, 10) == 6, "57 rows at 10 per page need 6 pages, got %d" % total_pages(57, 10)
+    assert total_pages(50, 10) == 5 and total_pages(0, 10) == 0 and total_pages(1, 10) == 1, "an exact multiple, zero rows or one row is off"
+
+
+def test_page_slice():
+    rows = list(range(25))
+    assert page_slice(rows, 1, 10) == list(range(10)), "page 1 should be the first 10 rows, got %r..." % (page_slice(rows, 1, 10)[:3],)
+    assert page_slice(rows, 3, 10) == [20, 21, 22, 23, 24] and page_slice(rows, 4, 10) == [], "the last page or a page past the end is off"
+
+
+def test_window_is_inclusive():
+    assert window(list(range(10)), 0, 2) == [0, 1, 2], "window(rows, 0, 2) should be three rows, got %r" % (window(list(range(10)), 0, 2),)
+    assert window(list(range(10)), 4, 4) == [4], "a window from 4 to 4 holds one row"
+
+
+def test_status_counts():
+    got = status_counts([{"status": "paid"}, {"status": "paid"}, {"status": "refunded"}])
+    assert got == {"paid": 2, "refunded": 1}, "expected {'paid': 2, 'refunded': 1}, got %r" % (got,)
+
+
+def test_report_first_page():
+    lines = report_page([dict(o) for o in ORDERS], 1)
+    assert lines[0] == "page 1 of 6" and len(lines) == 11 and lines[1].startswith("1000"), "page 1 should have the header and orders 1000 to 1009: %r" % (lines[:2],)
+
+
+def test_resume_and_files():
+    orders = [dict(o) for o in ORDERS]
+    assert [o["id"] for o in resume_after(orders, 1054)] == [1055, 1056], "resume_after should return what follows the given id"
+    assert file_names(orders, 20) == ["orders-001.csv", "orders-002.csv", "orders-003.csv"], "57 orders at 20 per file make 3 files"
+
+
+def test_item_quantities():
+    want = {o["id"]: sum(i["qty"] for i in ITEMS[o["id"]]) for o in ORDERS[:6]}
+    assert items_for(ORDERS[:6]) == want, "item quantities are off: %r" % (items_for(ORDERS[:6]),)
+===REVIEW===
+purpose: A nightly export job: it pages through the orders API, fetches each order's line items, and builds report pages, file splits and summary statistics from them.
+better: Fetch line items in one batched call per page instead of one call per order.
+better: Put the page arithmetic (total pages, slices, windows) behind one tested helper so the 0-based and 1-based conventions live in a single place.
+better: Add retries and a resume point, so a failure on page 3 does not restart the whole export.
+===BUG===
+type: pagination
+summary: breaks out before keeping the last page
+runtime: The third response holds the last 7 orders and next_cursor None. The loop sees the None cursor and breaks before orders.extend runs, so those 7 are thrown away: 50 orders come back instead of 57. No exception.
+explain: The last page still carries data. The page has to be added to the result first; only then is the cursor checked to decide whether to stop.
+---find---
+        if cursor is None:
+            break
+        orders.extend(page["orders"])
+---replace---
+        orders.extend(page["orders"])
+        if cursor is None:
+            break
+===BUG===
+type: pagination
+summary: range stops before the last item page
+runtime: Order 1001 has 5 items on 3 pages. range(2, 3) yields only 2, so page 3 is never requested and 4 items come back. An order with 2 pages gets range(2, 2), which is empty, so only its first page is read. No exception.
+explain: range() excludes its stop value. Pages run from 1 to P inclusive, so the loop needs range(2, pages + 1).
+---find---
+    for page in range(2, first["pages"]):
+---replace---
+    for page in range(2, first["pages"] + 1):
+===BUG===
+type: pagination
+summary: floor division drops the partly filled last page
+runtime: total_pages(57, 10) is 57 // 10 == 5, but 57 rows need 6 pages. The report header says "page 1 of 5" and the stats show 5 report pages. Exact multiples such as 50 rows come out right, which hides it.
+explain: Floor division ignores the remainder. Rounding up is (count + per_page - 1) // per_page.
+---find---
+    return count // per_page
+---replace---
+    return (count + per_page - 1) // per_page
+===BUG===
+type: pagination
+summary: treats a 1-based page number as 0-based
+runtime: page_slice(rows, 1, 10) starts at index 1 * 10 == 10, so page 1 shows rows 10 to 19 and the first ten rows never appear. The report's first page starts with order 1010 instead of 1000. No exception.
+explain: Pages are numbered from 1, so page 1 must start at index 0: start = (page - 1) * per_page.
+---find---
+    start = page * per_page
+---replace---
+    start = (page - 1) * per_page
+===BUG===
+type: pagination
+summary: slice end is exclusive but the docstring says inclusive
+runtime: window(rows, 0, 2) evaluates rows[0:2] and returns two rows, positions 0 and 1. The row at position 2 is left out, and window(rows, 4, 4) returns []. No exception.
+explain: A Python slice stops before its end index. To include position last, the slice has to end at last + 1.
+---find---
+    return rows[first:last]
+---replace---
+    return rows[first:last + 1]
+===BUG===
+type: dicts_json
+summary: counter starts at 1 instead of 0
+runtime: The first time a status is seen, counts.get(status, 1) returns 1 and the code stores 2. Every status ends up one too high: two paid orders are reported as 3. No exception.
+explain: The default passed to .get is the count before this order, which is 0 for a status not seen yet.
+---find---
+        counts[status] = counts.get(status, 1) + 1
+---replace---
+        counts[status] = counts.get(status, 0) + 1
+===END===

@@ -1,0 +1,56 @@
+===META===
+topic: retries_limits
+level: drill
+try: RateLimiter(2).allow()
+===TITLE===
+A simple rate limiter
+===TASK===
+RateLimiter(3) should allow exactly three calls in a window and refuse the fourth.
+===SETUP===
+def reset():
+    pass
+===CODE===
+class RateLimiter:
+    """Allows at most limit calls per window."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.used = 0
+
+    def allow(self):
+        """Return True and count the call if it still fits in this window, else False."""
+        if self.used > self.limit:
+            return False
+        self.used += 1
+        return True
+
+
+if __name__ == "__main__":
+    limiter = RateLimiter(3)
+    print("five attempts with a limit of 3:", [limiter.allow() for _ in range(5)])
+===HELPERS===
+No helpers in this drill.
+    Make a limiter with RateLimiter(3) and call its allow() method several times.
+===TESTS===
+def test_exactly_the_limit():
+    limiter = RateLimiter(3)
+    got = [limiter.allow() for _ in range(5)]
+    assert got == [True, True, True, False, False], "a limit of 3 should allow three calls, got %r" % (got,)
+
+
+def test_limit_of_one():
+    limiter = RateLimiter(1)
+    assert [limiter.allow() for _ in range(3)] == [True, False, False], "a limit of 1 allows one call"
+
+
+def test_limit_zero():
+    assert RateLimiter(0).allow() is False, "a limit of 0 allows nothing"
+===BUG===
+summary: the limiter lets one call too many through
+runtime: After three allowed calls used is 3. The test 3 > 3 is false, so the fourth call is allowed as well and used becomes 4; only the fifth call is refused. A limit of 3 lets 4 calls through, and a limit of 0 lets 1 through. No exception.
+explain: The window is full as soon as used equals the limit, so the comparison has to be >=.
+---find---
+        if self.used > self.limit:
+---replace---
+        if self.used >= self.limit:
+===END===

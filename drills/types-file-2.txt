@@ -1,0 +1,147 @@
+===META===
+topic: types
+level: file
+try: [type(row["rating"]).__name__ for row in get_rows()]
+===TITLE===
+Course feedback tally
+===TASK===
+summary(rows) should count each rating once under one key, find the median rating and list the respondents by name, with "anonymous" for anyone who left the name blank.
+===SETUP===
+ROWS = [
+    {"name": "Ana", "rating": 5}, {"name": " ben ", "rating": "4"}, {"rating": 4}, {"name": "Chloe", "rating": "5"},
+    {"name": None, "rating": 2}, {"name": "Dev", "rating": 4}, {"name": "Eli", "rating": "3"},
+]
+
+
+def reset():
+    pass
+
+
+def get_rows():
+    return [dict(row) for row in ROWS]
+===CODE===
+"""Tally the feedback forms for a course.
+
+Each row is a dict with a rating from 1 to 5 and, optionally, a name. The
+forms were typed in by two people: one entered ratings as numbers, the
+other as text, so "4" and 4 both occur and mean the same rating.
+"""
+
+
+def clean_name(row):
+    """Return the respondent's name, tidied.
+
+    Surrounding spaces are removed and the first letter is capitalised.
+    A missing or empty name gives "anonymous".
+    """
+    name = str(row.get("name")).strip()
+    return name.capitalize() if name else "anonymous"
+
+
+def rating_of(row):
+    """Return the row's rating as an int."""
+    return int(row["rating"])
+
+
+def tally(rows):
+    """Return {rating: number of rows with that rating}, with int keys."""
+    counts = {}
+    for row in rows:
+        rating = row["rating"]
+        counts[rating] = counts.get(rating, 0) + 1
+    return counts
+
+
+def median(values):
+    """Return the middle value of a non-empty list of numbers.
+
+    For an even number of values, the higher of the two middle values.
+    """
+    ordered = sorted(values)
+    return ordered[len(ordered) / 2]
+
+
+def respondents(rows):
+    """Return the tidied names, sorted, with every "anonymous" last."""
+    names = [clean_name(row) for row in rows]
+    return sorted(name for name in names if name != "anonymous") + [name for name in names if name == "anonymous"]
+
+
+def most_common_rating(rows):
+    """Return the rating given most often; a tie goes to the higher rating."""
+    counts = tally(rows)
+    return max(counts, key=lambda rating: (counts[rating], rating))
+
+
+def summary(rows):
+    """Return the tally, the median rating, the most common rating and the respondents."""
+    return {
+        "tally": tally(rows),
+        "median": median([rating_of(row) for row in rows]),
+        "most_common": most_common_rating(rows),
+        "respondents": respondents(rows),
+    }
+
+
+if __name__ == "__main__":
+    rows = get_rows()
+    print("names:", respondents(rows))
+    print("tally:", tally(rows))
+    print("median:", median([rating_of(row) for row in rows]))
+    print("summary:", summary(rows))
+===HELPERS===
+get_rows() -> list of rows
+    A fresh copy of the seven sample forms, for example {"name": " ben ", "rating": "4"}. Ratings are a mix of ints
+    and digit strings. One row has no name key and one has name None.
+ROWS
+    The same seven rows as stored. As numbers, the ratings are 5, 4, 4, 5, 2, 4, 3.
+===TESTS===
+def test_clean_name():
+    assert clean_name({"name": " ben "}) == "Ben" and clean_name({"name": "Ana"}) == "Ana", "tidying is off"
+    assert clean_name({}) == "anonymous" and clean_name({"name": None}) == "anonymous" and clean_name({"name": "  "}) == "anonymous", "a missing, None or blank name should be anonymous, got %r" % (clean_name({}),)
+
+
+def test_tally_uses_one_key_per_rating():
+    assert tally(get_rows()) == {5: 2, 4: 3, 2: 1, 3: 1}, "tally is off: %r" % (tally(get_rows()),)
+
+
+def test_median():
+    assert median([5, 4, 4, 5, 2, 4, 3]) == 4, "the median of the seven ratings is 4"
+    assert median([1, 9]) == 9 and median([7]) == 7, "even-length or single-value lists are off"
+
+
+def test_respondents():
+    assert respondents(get_rows()) == ["Ana", "Ben", "Chloe", "Dev", "Eli", "anonymous", "anonymous"], "respondents are off: %r" % (respondents(get_rows()),)
+
+
+def test_summary():
+    got = summary(get_rows())
+    assert got["tally"] == {5: 2, 4: 3, 2: 1, 3: 1} and got["median"] == 4 and got["most_common"] == 4, "summary is off: %r" % (got,)
+===BUG===
+type: types
+summary: str(None) is the text "None", not an empty string
+runtime: For a row with no name, row.get("name") is None and str(None) is the four-letter string "None". It is not empty, so the function returns "None" as if it were somebody's name. respondents() lists two people called "None" and nobody as anonymous. No exception.
+explain: str() turns None into visible text. Substitute an empty string before tidying: (row.get("name") or "").strip().
+---find---
+    name = str(row.get("name")).strip()
+---replace---
+    name = (row.get("name") or "").strip()
+===BUG===
+type: types
+summary: counts "4" and 4 under two different keys
+runtime: The raw rating is used as the dict key, and the string "4" and the int 4 are different keys. The tally comes out as {5: 1, "4": 1, 4: 2, "5": 1, 2: 1, "3": 1}: six buckets where four are expected, and no rating appears to have been given more than twice. No exception.
+explain: Values that mean the same thing have to be converted to one type before they are used as keys. rating_of() already does the conversion.
+---find---
+        rating = row["rating"]
+---replace---
+        rating = rating_of(row)
+===BUG===
+type: types
+summary: indexes the list with the float that / returns
+runtime: len(ordered) / 2 is 3.5 for seven values, and even 2 / 2 gives the float 1.0. A list index has to be an int, so ordered[3.5] raises TypeError: list indices must be integers or slices, not float.
+explain: In Python 3 the / operator always produces a float. Floor division gives the int position of the middle item: len(ordered) // 2.
+---find---
+    return ordered[len(ordered) / 2]
+---replace---
+    return ordered[len(ordered) // 2]
+===END===

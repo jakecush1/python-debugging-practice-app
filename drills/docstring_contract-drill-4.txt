@@ -1,0 +1,56 @@
+===META===
+topic: docstring_contract
+level: drill
+try: completion(5, 20)
+===TITLE===
+Progress bar
+===TASK===
+completion(done, total) should return a whole percentage from 0 to 100, so that progress_bar(5, 20) shows a quarter-full bar and "25%".
+===SETUP===
+def reset():
+    pass
+===CODE===
+def completion(done, total):
+    """Return how much of the work is done, as a whole percentage from 0 to 100.
+
+    completion(5, 20) is 25. Returns 0 when total is 0.
+    """
+    if total == 0:
+        return 0
+    return round(done / total)
+
+
+def progress_bar(done, total, width=20):
+    """Return a bar such as "[#####...............] 25%"."""
+    percent = completion(done, total)
+    filled = width * percent // 100
+    return "[%s%s] %d%%" % ("#" * filled, "." * (width - filled), percent)
+
+
+if __name__ == "__main__":
+    for done in (0, 5, 13, 20):
+        print(progress_bar(done, 20))
+===HELPERS===
+No helpers in this drill.
+    completion() and progress_bar() are plain functions. Call them with any numbers, for example progress_bar(5, 20).
+===TESTS===
+def test_completion_is_a_percentage():
+    assert completion(5, 20) == 25, "5 of 20 is 25 percent, got %r" % (completion(5, 20),)
+    assert completion(20, 20) == 100 and completion(0, 20) == 0 and completion(3, 0) == 0, "the edges are off"
+
+
+def test_rounding():
+    assert completion(1, 3) == 33 and completion(2, 3) == 67, "thirds should round to 33 and 67"
+
+
+def test_progress_bar():
+    assert progress_bar(5, 20) == "[#####...............] 25%", "the bar is off: %r" % (progress_bar(5, 20),)
+===BUG===
+summary: returns a fraction rounded to 0 or 1, not a percentage
+runtime: done / total is a fraction between 0 and 1. round(5 / 20) is round(0.25), which is 0, so the bar for 5 of 20 is empty and reads "0%". 13 of 20 gives round(0.65), which is 1, shown as "1%". No exception.
+explain: The docstring promises a number from 0 to 100. The fraction has to be multiplied by 100 before it is rounded.
+---find---
+    return round(done / total)
+---replace---
+    return round(100 * done / total)
+===END===

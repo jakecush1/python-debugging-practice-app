@@ -1,0 +1,78 @@
+===META===
+topic: error_handling
+level: drill
+try: open_store()["settings"]
+===TITLE===
+Read a setting and close the store
+===TASK===
+read_setting(name) should return the setting's value, raise KeyError for a setting that does not exist, and close the store either way.
+===SETUP===
+OPEN = {"count": 0}
+_SETTINGS = {"theme": "dark", "page_size": 25, "beta": False}
+
+
+def reset():
+    OPEN["count"] = 0
+
+
+def open_store():
+    OPEN["count"] += 1
+    return {"settings": dict(_SETTINGS), "open": True}
+
+
+def close_store(conn):
+    if conn["open"]:
+        conn["open"] = False
+        OPEN["count"] -= 1
+===CODE===
+def read_setting(name):
+    """Return the value of one setting from the store.
+
+    Raises KeyError for an unknown name. The store connection is always closed.
+    """
+    conn = open_store()
+    value = None
+    try:
+        value = conn["settings"][name]
+    finally:
+        close_store(conn)
+        return value
+
+
+if __name__ == "__main__":
+    print("theme:", read_setting("theme"))
+    try:
+        print("a setting that does not exist:", read_setting("colour"))
+    except KeyError:
+        print("a setting that does not exist: KeyError")
+===HELPERS===
+open_store() -> {"settings": {...}, "open": True}
+    Opens a connection to the fake settings store. The settings are theme ("dark"), page_size (25) and beta (False).
+close_store(conn)
+    Closes a connection.
+OPEN
+    {"count": how many connections are open right now}. It should be 0 after every read_setting() call.
+===TESTS===
+def test_reads_values():
+    assert read_setting("theme") == "dark" and read_setting("beta") is False, "theme is dark and beta is False"
+    assert OPEN["count"] == 0, "the connection should be closed after reading"
+
+
+def test_unknown_setting_raises():
+    try:
+        got = read_setting("colour")
+    except KeyError:
+        assert OPEN["count"] == 0, "the connection should be closed after a failed read too"
+        return
+    assert False, "an unknown setting should raise KeyError, but the function returned %r" % (got,)
+===BUG===
+summary: a return inside finally swallows the KeyError
+runtime: For "colour" the lookup raises KeyError. The finally block runs, closes the store, and then its return statement ends the function normally: the exception in flight is discarded and the caller gets None. An unknown setting looks like a setting whose value is None. No exception.
+explain: A return (or break) inside finally replaces whatever was happening, including an exception. Keep finally for cleanup only and put the return after the try statement.
+---find---
+        close_store(conn)
+        return value
+---replace---
+        close_store(conn)
+    return value
+===END===

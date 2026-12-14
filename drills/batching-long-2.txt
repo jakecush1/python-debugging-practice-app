@@ -1,0 +1,396 @@
+===META===
+topic: batching
+level: long
+try: [text_bytes(message) for message in dedupe(get_campaign())]
+===TITLE===
+SMS campaign sender
+===TASK===
+send_campaign() should send each of the 9 unique campaign messages exactly once, in batches the gateway accepts (at most 4 messages and 40 bytes of text per call).
+===SETUP===
+MAX_COUNT = 4
+MAX_BYTES = 40
+SENT = []
+LOG = []
+_calls = {"n": 0}
+_CAMPAIGN = [
+    ("+15550001", "Sale ends 6pm"), ("+15550002", "Café opens 8am"), ("+15550003", "Your order shipped"),
+    ("+15550004", "Señor Muñoz: sí"), ("+15550005", "Table for 2 at 7"), ("+15550006", "Señor Muñoz: sí"),
+    ("+15550007", "Code 4471"), ("+15550001", "Sale ends 6pm"), ("+15550008", "Bring ID"), ("+15550009", "Niño gratis hoy"),
+]
+
+
+def reset():
+    SENT.clear()
+    LOG.clear()
+    _calls["n"] = 0
+
+
+def get_campaign():
+    return [{"to": to, "text": text} for to, text in _CAMPAIGN]
+
+
+def log(line):
+    LOG.append(line)
+
+
+def send_batch(batch):
+    _calls["n"] += 1
+    if _calls["n"] > 200:
+        raise RuntimeError("send_batch called too many times (infinite loop?)")
+    if not isinstance(batch, list) or not batch:
+        raise ValueError("send_batch needs a non-empty list of messages")
+    for message in batch:
+        if not isinstance(message, dict) or "to" not in message or "text" not in message:
+            raise ValueError("not a message: %r" % (message,))
+    if len(batch) > MAX_COUNT:
+        raise ValueError("batch has %d messages, the limit is %d" % (len(batch), MAX_COUNT))
+    size = sum(len(message["text"].encode("utf-8")) for message in batch)
+    if size > MAX_BYTES:
+        raise ValueError("batch is %d bytes, the limit is %d" % (size, MAX_BYTES))
+    first = sum(len(done) for done in SENT) + 1
+    SENT.append([dict(message) for message in batch])
+    return {"ids": ["sms-%d" % n for n in range(first, first + len(batch))]}
+===CODE===
+"""Send an SMS campaign through the gateway in batches.
+
+send_batch(batch) accepts at most MAX_COUNT messages per call, and the
+texts in one call may add up to at most MAX_BYTES bytes. The gateway
+counts bytes of the UTF-8 encoding, not characters. A message is a dict
+{"to": phone number, "text": message text}.
+"""
+from itertools import zip_longest
+
+FOOTER = " STOP=off"
+
+
+def dedupe(messages):
+    """Return the messages without repeats, keeping the first of each and the original order.
+
+    Two messages are the same when both the number and the text match.
+    """
+    seen = set()
+    unique = []
+    for message in messages:
+        key = (message["to"], message["text"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(message)
+    return unique
+
+
+def recipients(messages):
+    """Return the phone numbers the messages go to, sorted, no repeats."""
+    return sorted({message["to"] for message in messages})
+
+
+def with_footer(messages, footer=FOOTER):
+    """Return new messages whose text has the footer added at the end.
+
+    The messages passed in are left exactly as they were, so calling
+    this twice on the same list gives the same result both times.
+    """
+    for message in messages:
+        message["text"] += footer
+    return messages
+
+
+def text_bytes(message):
+    """Return the size of a message's text as the gateway counts it: UTF-8 bytes.
+
+    "Señor" is 5 characters but 6 bytes.
+    """
+    return len(message["text"])
+
+
+def total_bytes(batch):
+    """Return the combined text size of a batch in bytes."""
+    return sum(text_bytes(message) for message in batch)
+
+
+def fits(batch):
+    """True when the gateway would accept the batch: not empty, and within both limits."""
+    return 0 < len(batch) <= MAX_COUNT and total_bytes(batch) <= MAX_BYTES
+
+
+def split_oversized(messages, max_bytes=MAX_BYTES):
+    """Return (sendable, too_long): messages that fit in a batch on their own, and those that never can."""
+    sendable = [message for message in messages if text_bytes(message) <= max_bytes]
+    too_long = [message for message in messages if text_bytes(message) > max_bytes]
+    return sendable, too_long
+
+
+def by_recipient(messages):
+    """Return {phone number: [texts in order]}."""
+    grouped = {}
+    for message in messages:
+        grouped.setdefault(message["to"], []).append(message["text"])
+    return grouped
+
+
+def average_bytes(messages):
+    """Return the mean text size in bytes, rounded to 1 place, or 0.0 for no messages."""
+    if not messages:
+        return 0.0
+    return round(sum(text_bytes(message) for message in messages) / len(messages), 1)
+
+
+def by_count(messages, size=MAX_COUNT):
+    """Split messages into lists of at most size, keeping their order.
+
+    The last list holds whatever is left over, so it can be shorter. No
+    messages means no lists.
+    """
+    groups = zip_longest(*[iter(messages)] * size)
+    return [list(group) for group in groups]
+
+
+def by_bytes(messages, max_bytes=MAX_BYTES):
+    """Split messages into lists whose texts total at most max_bytes each.
+
+    Messages stay in order, and each list is filled as far as it will
+    go: a message that brings the total to exactly max_bytes still fits.
+    """
+    batches = []
+    current = []
+    size = 0
+    for message in messages:
+        cost = text_bytes(message)
+        if current and size + cost >= max_bytes:
+            batches.append(current)
+            current = []
+            size = 0
+        current.append(message)
+        size += cost
+    if current:
+        batches.append(current)
+    return batches
+
+
+def by_both(messages):
+    """Split messages so that every list respects the byte limit and the count limit."""
+    batches = []
+    for group in by_bytes(messages):
+        batches.extend(by_count(group))
+    return batches
+
+
+def largest_batch(batches):
+    """Return the batch with the most bytes of text, or None when there are no batches."""
+    return max(batches, key=total_bytes, default=None)
+
+
+def batch_sizes(batches):
+    """Return (message count, bytes) for each batch."""
+    return [(len(batch), total_bytes(batch)) for batch in batches]
+
+
+def rejected(batches):
+    """Return the positions (from 0) of the batches the gateway would refuse."""
+    return [position for position, batch in enumerate(batches) if not fits(batch)]
+
+
+def send_all(batches):
+    """Send each batch with send_batch() and return every id the gateway issued, in order."""
+    ids = []
+    for batch in batches:
+        ids = ids.extend(send_batch(batch)["ids"])
+    return ids
+
+
+def send_in_fours(messages):
+    """Send short messages four at a time, ignoring the byte limit, and return their ids.
+
+    Only for messages known to be small, such as one-time codes.
+    """
+    return send_all(by_count(messages))
+
+
+def numbered(batches):
+    """Yield (number, batch) pairs, numbering the batches from 1."""
+    for number, batch in enumerate(batches, 1):
+        yield number, batch
+
+
+def cost_estimate(batches, price_per_call=0.02, price_per_message=0.01):
+    """Return the gateway's charge for sending the batches, rounded to cents."""
+    messages = sum(len(batch) for batch in batches)
+    return round(len(batches) * price_per_call + messages * price_per_message, 2)
+
+
+def send_campaign(messages):
+    """Send a campaign and return a report.
+
+    Repeated messages are dropped, the rest are packed by size and sent
+    in order, and one log line "batch N of M" is written per batch.
+    Returns {"messages": unique messages, "batches": M, "ids": [...]}.
+    """
+    unique = dedupe(messages)
+    batches = numbered(by_both(unique))
+    total = len(list(batches))
+    sent = []
+    for number, batch in batches:
+        sent.extend(send_batch(batch)["ids"])
+        log("batch %d of %d" % (number, total))
+    return {"messages": len(unique), "batches": total, "ids": sent}
+
+
+def campaign_preview(messages):
+    """Return what send_campaign would do, without sending: sizes, cost and numbers."""
+    batches = by_both(dedupe(messages))
+    return {
+        "batches": batch_sizes(batches),
+        "cost": cost_estimate(batches),
+        "recipients": len(recipients(messages)),
+        "would_be_rejected": rejected(batches),
+    }
+
+
+if __name__ == "__main__":
+    campaign = get_campaign()
+    unique = dedupe(campaign)
+    print("unique messages:", len(unique), "| bytes:", [text_bytes(message) for message in unique])
+    print("in fours:", [len(batch) for batch in by_count(unique)])
+    print("by size:", batch_sizes(by_bytes(unique)))
+    print("preview:", campaign_preview(campaign))
+    print("with footer:", with_footer(unique[:1])[0]["text"], "| original:", unique[0]["text"])
+    codes = [{"to": "+1555010%d" % n, "text": "Code %d" % (4000 + n)} for n in range(6)]
+    print("codes sent:", send_in_fours(codes))
+    print("campaign:", send_campaign(campaign))
+    print("log:", LOG, "| calls to the gateway:", len(SENT))
+===HELPERS===
+send_batch(batch) -> {"ids": ["sms-1", ...]}
+    The fake SMS gateway. batch must be a non-empty list of at most MAX_COUNT (4) message dicts whose texts total
+    at most MAX_BYTES (40) UTF-8 bytes. Anything else raises ValueError that says what was wrong.
+get_campaign() -> list of messages
+    A fresh copy of the sample campaign: ten messages like {"to": "+15550004", "text": "Señor Muñoz: sí"}.
+    One message is an exact repeat, and three texts contain accented letters (2 bytes each in UTF-8).
+log(line)
+    Appends to LOG.
+SENT, LOG
+    Every batch the gateway accepted, in order, and every logged line. Print them after a run.
+===TESTS===
+def _texts(sizes):
+    return [{"to": "+1555%04d" % n, "text": "x" * size} for n, size in enumerate(sizes)]
+
+
+def test_by_count_has_no_padding():
+    messages = _texts([3] * 9)
+    assert by_count(messages) == [messages[0:4], messages[4:8], messages[8:9]], "9 messages should split 4, 4, 1 with nothing added: %r" % ([len(b) for b in by_count(messages)],)
+    assert by_count(messages[:8]) == [messages[0:4], messages[4:8]] and by_count([]) == [], "exact multiples or the empty case are off"
+
+
+def test_text_bytes_counts_utf8_bytes():
+    assert text_bytes({"to": "x", "text": "Code 4471"}) == 9, "plain text is one byte per character"
+    assert text_bytes({"to": "x", "text": "Señor"}) == 6, '"Señor" is 6 bytes, got %r' % (text_bytes({"to": "x", "text": "Señor"}),)
+
+
+def test_by_bytes_fills_a_batch_exactly():
+    got = [[len(m["text"]) for m in batch] for batch in by_bytes(_texts([10, 10, 20, 15, 25]))]
+    assert got == [[10, 10, 20], [15, 25]], "two batches of exactly 40 bytes were expected, got %r" % (got,)
+
+
+def test_by_bytes_on_the_campaign():
+    batches = by_both(dedupe(get_campaign()))
+    assert [len(batch) for batch in batches] == [2, 2, 2, 3], "expected batches of 2, 2, 2 and 3 messages, got %r" % ([len(batch) for batch in batches],)
+    assert all(sum(len(m["text"].encode("utf-8")) for m in batch) <= 40 for batch in batches), "a batch is over 40 bytes"
+
+
+def test_with_footer_leaves_the_input_alone():
+    messages = [{"to": "+1", "text": "Hi"}, {"to": "+2", "text": "Yo"}]
+    first = with_footer(messages, "!")
+    assert [m["text"] for m in first] == ["Hi!", "Yo!"], "the footer should be added: %r" % (first,)
+    assert [m["text"] for m in messages] == ["Hi", "Yo"], "the messages passed in were changed: %r" % (messages,)
+    assert [m["text"] for m in with_footer(messages, "!")] == ["Hi!", "Yo!"], "a second call should give the same result"
+
+
+def test_send_all_returns_every_id():
+    messages = _texts([5] * 6)
+    assert send_all([messages[:4], messages[4:]]) == ["sms-%d" % n for n in range(1, 7)], "six ids were expected"
+    assert send_all([]) == [], "no batches means no ids"
+
+
+def test_send_in_fours():
+    assert send_in_fours(_texts([4] * 6)) == ["sms-%d" % n for n in range(1, 7)] and [len(b) for b in SENT] == [4, 2], "six codes should go out as 4 and 2"
+
+
+def test_send_campaign_sends_everything_once():
+    report = send_campaign(get_campaign())
+    assert report == {"messages": 9, "batches": 4, "ids": ["sms-%d" % n for n in range(1, 10)]}, "report is off: %r" % (report,)
+    assert [m["text"] for batch in SENT for m in batch] == [m["text"] for m in dedupe(get_campaign())], "the gateway should have each unique message once, in order"
+    assert LOG == ["batch 1 of 4", "batch 2 of 4", "batch 3 of 4", "batch 4 of 4"], "log is off: %r" % (LOG,)
+
+
+def test_preview_and_helpers():
+    campaign = get_campaign()
+    assert len(dedupe(campaign)) == 9 and len(recipients(campaign)) == 9, "dedupe or recipients is off"
+    preview = campaign_preview(campaign)
+    assert preview["batches"] == [(2, 28), (2, 36), (2, 34), (3, 33)] and preview["cost"] == 0.17 and preview["would_be_rejected"] == [], "preview is off: %r" % (preview,)
+    assert largest_batch([]) is None and rejected([_texts([30, 30])]) == [0] and fits(_texts([40])), "largest_batch, rejected or fits is off"
+    ok, too_long = split_oversized(_texts([40, 41, 3]))
+    assert [len(m["text"]) for m in ok] == [40, 3] and [len(m["text"]) for m in too_long] == [41], "split_oversized is off"
+    assert by_recipient(campaign)["+15550001"] == ["Sale ends 6pm", "Sale ends 6pm"] and average_bytes(_texts([10, 15])) == 12.5 and average_bytes([]) == 0.0, "by_recipient or average_bytes is off"
+===REVIEW===
+purpose: A campaign sender for an SMS gateway: it removes repeated messages, packs the rest into batches that respect a count limit and a byte limit, sends them in order with a log line per batch, and offers a preview with sizes and cost.
+better: Handle a rejected or failed batch: today one ValueError from the gateway ends the campaign half-sent, with no record of which messages went out.
+better: Make sending idempotent (a campaign id plus message index as a key) so a restart after a crash does not text people twice.
+better: Replace by_count's zip_longest trick with a plain slice loop; it is shorter to read and has no padding to remove.
+better: Deal with a single message that is over the byte limit on its own, which by_bytes currently puts in a batch the gateway will refuse.
+===BUG===
+type: mutable_state
+summary: adds the footer to the caller's own message dicts
+runtime: The loop changes message["text"] on the dicts it was given and returns the same list. After one call the caller's messages already end in the footer, and a second call adds it again: "Hi!" becomes "Hi!!". No exception.
+explain: The docstring promises new messages and an untouched input. Build new dicts instead of assigning into the old ones.
+---find---
+    for message in messages:
+        message["text"] += footer
+    return messages
+---replace---
+    return [dict(message, text=message["text"] + footer) for message in messages]
+===BUG===
+type: batching
+summary: measures a text in characters, not in UTF-8 bytes
+runtime: len("Señor Muñoz: sí") is 15, but the gateway counts 18 bytes because ñ and í take two bytes each. The packer thinks three messages total exactly 40 and puts them in one batch; the gateway measures 43 and raises ValueError: batch is 43 bytes, the limit is 40.
+explain: len() of a str counts characters. The limit is in bytes, so measure the encoded text: len(text.encode("utf-8")).
+---find---
+    return len(message["text"])
+---replace---
+    return len(message["text"].encode("utf-8"))
+===BUG===
+type: batching
+summary: zip_longest pads the last batch with None
+runtime: zip_longest fills the short final group with None so that every group has size items. With 9 messages the third batch is [message, None, None, None]. send_batch() then raises ValueError: not a message: None.
+explain: This "grouper" idiom always pads. The padding has to be dropped from each group, or the split written with slices: messages[i:i + size].
+---find---
+    return [list(group) for group in groups]
+---replace---
+    return [[message for message in group if message is not None] for group in groups]
+===BUG===
+type: batching
+summary: closes a batch that the next message would fill exactly
+runtime: With sizes 10, 10 and 20 the running total would reach exactly 40. size + cost >= max_bytes is true at 40, so the batch is closed at 20 bytes and the 20-byte message starts a new one. Five messages that fit in two batches go out as three. No exception.
+explain: The limit is "at most max_bytes", so a total equal to the limit is allowed. Only a total greater than the limit should close the batch: use >.
+---find---
+        if current and size + cost >= max_bytes:
+---replace---
+        if current and size + cost > max_bytes:
+===BUG===
+type: types
+summary: assigns the result of list.extend(), which is None
+runtime: extend() changes the list in place and returns None. After the first batch ids is None, so the second pass raises AttributeError: 'NoneType' object has no attribute 'extend'. With a single batch the function returns None instead of the ids.
+explain: Methods that modify a list in place (append, extend, sort) return None. Call ids.extend(...) on its own line without assigning it.
+---find---
+        ids = ids.extend(send_batch(batch)["ids"])
+---replace---
+        ids.extend(send_batch(batch)["ids"])
+===BUG===
+type: loops_scope
+summary: the generator is used up by counting it before the send loop
+runtime: numbered() returns a generator. len(list(batches)) reads it to the end to count 4 batches, and a generator cannot be read twice, so the for loop that follows gets nothing. The report says 4 batches and an empty ids list, the gateway is never called and nothing is logged. No exception.
+explain: A generator yields its items once. Anything that needs both a count and a loop has to store the items in a list first.
+---find---
+    batches = numbered(by_both(unique))
+    total = len(list(batches))
+---replace---
+    batches = list(numbered(by_both(unique)))
+    total = len(batches)
+===END===

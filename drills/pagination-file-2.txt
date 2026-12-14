@@ -1,0 +1,159 @@
+===META===
+topic: pagination
+level: file
+try: get_releases(2)
+===TITLE===
+Release notes feed
+===TASK===
+fetch_releases() should return all 11 releases, and releases_since(version) only the newer ones, without requesting pages it does not need.
+===SETUP===
+VERSIONS = ["1.12", "1.11", "1.10", "1.9", "1.8", "1.7", "1.6", "1.5", "1.4", "1.3", "1.2"]
+BREAKING = {"1.10", "1.6"}
+CALLS = {"n": 0}
+
+
+def reset():
+    CALLS["n"] = 0
+
+
+def get_releases(page):
+    CALLS["n"] += 1
+    if CALLS["n"] > 50:
+        raise RuntimeError("get_releases called more than 50 times (infinite loop?)")
+    if page < 1:
+        raise ValueError("pages start at 1")
+    rows = [{"version": v, "title": "Release %s" % v, "breaking": v in BREAKING} for v in VERSIONS[(page - 1) * 3:page * 3]]
+    return {"releases": rows, "page": page, "pages": 4}
+===CODE===
+"""Read a product's release notes from a paginated feed.
+
+get_releases(page) returns {"releases": [...], "page": n, "pages": total}.
+Pages start at 1 and the newest release comes first. A version is text
+such as "1.9" or "1.10"; 1.10 is newer than 1.9.
+"""
+
+
+def as_tuple(version):
+    """Turn "1.10" into (1, 10) so that versions compare as numbers."""
+    return tuple(int(part) for part in version.split("."))
+
+
+def fetch_releases():
+    """Return every release, newest first."""
+    releases = []
+    page = 1
+    pages = 1
+    while page <= pages:
+        page += 1
+        data = get_releases(page)
+        pages = data["pages"]
+        releases.extend(data["releases"])
+    return releases
+
+
+def releases_since(version):
+    """Return the releases newer than version, newest first.
+
+    The feed is newest first, so as soon as a release at or below
+    version turns up, the function is finished: no later page is requested.
+    """
+    newer = []
+    page = 1
+    while True:
+        data = get_releases(page)
+        for release in data["releases"]:
+            if release["version"] <= version:
+                continue
+            newer.append(release)
+        if page >= data["pages"]:
+            return newer
+        page += 1
+
+
+def versions(releases):
+    """Return just the version strings of the releases, in order."""
+    return [release["version"] for release in releases]
+
+
+def breaking_changes(releases):
+    """Return the versions that are marked as breaking, in order."""
+    return [release["version"] for release in releases if release["breaking"]]
+
+
+def upgrade_notes(current):
+    """Return the lines to show someone upgrading from version current."""
+    newer = releases_since(current)
+    lines = ["%d releases since %s" % (len(newer), current)]
+    lines += ["%s%s" % (release["title"], " (breaking)" if release["breaking"] else "") for release in newer]
+    return lines
+
+
+if __name__ == "__main__":
+    print("all versions:", versions(fetch_releases()))
+    CALLS["n"] = 0
+    print("since 1.9:", versions(releases_since("1.9")), "in", CALLS["n"], "calls")
+    print("\n".join(upgrade_notes("1.7")))
+===HELPERS===
+get_releases(page) -> {"releases": [...], "page": n, "pages": 4}
+    Fake release feed: 3 releases per page, newest first, pages from 1. A release looks like
+    {"version": "1.10", "title": "Release 1.10", "breaking": True}.
+VERSIONS, BREAKING
+    The 11 versions on the feed, "1.12" down to "1.2", and the two that are breaking ("1.10" and "1.6").
+CALLS
+    {"n": how many times get_releases has been called}. Set CALLS["n"] = 0 before a call you want to measure.
+===TESTS===
+def test_fetch_all_releases():
+    assert versions(fetch_releases()) == VERSIONS, "expected all 11 versions, newest first, got %r" % (versions(fetch_releases()),)
+
+
+def test_releases_since_compares_numbers():
+    assert versions(releases_since("1.9")) == ["1.12", "1.11", "1.10"], "1.10, 1.11 and 1.12 are newer than 1.9, got %r" % (versions(releases_since("1.9")),)
+    assert versions(releases_since("1.12")) == [], "nothing is newer than 1.12"
+
+
+def test_releases_since_stops_paging():
+    releases_since("1.9")
+    assert CALLS["n"] == 2, "the cut-off is on page 2, so 2 calls are enough; %d were made" % CALLS["n"]
+
+
+def test_since_an_old_version():
+    assert versions(releases_since("1.3")) == VERSIONS[:9] and versions(releases_since("1.0")) == VERSIONS, "older cut-offs are off"
+
+
+def test_notes_and_breaking():
+    assert upgrade_notes("1.9") == ["3 releases since 1.9", "Release 1.12", "Release 1.11", "Release 1.10 (breaking)"], "upgrade notes are off: %r" % (upgrade_notes("1.9"),)
+    assert breaking_changes(releases_since("1.5")) == ["1.10", "1.6"] and as_tuple("1.10") == (1, 10), "breaking_changes or as_tuple is off"
+===BUG===
+type: pagination
+summary: moves to the next page before requesting the first one
+runtime: page starts at 1 and is increased before get_releases() is called, so the first request is for page 2. Page 1, with versions 1.12, 1.11 and 1.10, is never fetched; the loop also asks for page 5, which is empty. fetch_releases() returns 8 of the 11 releases. No exception.
+explain: The counter has to be advanced after the page has been fetched and used, at the bottom of the loop body.
+---find---
+        page += 1
+        data = get_releases(page)
+        pages = data["pages"]
+        releases.extend(data["releases"])
+---replace---
+        data = get_releases(page)
+        pages = data["pages"]
+        releases.extend(data["releases"])
+        page += 1
+===BUG===
+type: types
+summary: compares version strings as text
+runtime: "1.12" <= "1.9" is True for strings, because they are compared character by character and "1" sorts before "9". The newest releases are therefore treated as older than 1.9: releases_since("1.9") returns [] where it should return 1.12, 1.11 and 1.10. No exception.
+explain: Text comparison is alphabetical, so "1.10" sorts before "1.9". Compare the numeric parts instead; as_tuple() exists for that.
+---find---
+            if release["version"] <= version:
+---replace---
+            if as_tuple(release["version"]) <= as_tuple(version):
+===BUG===
+type: pagination
+summary: skips old releases but keeps requesting every remaining page
+runtime: continue moves on to the next release in the same page, and the while loop then carries on to the last page. The result is right, but releases_since("1.9") makes 4 calls where 2 are enough, and on a long feed it would read the whole history every time. No exception.
+explain: The docstring says the function is finished as soon as it meets a release at or below version. That is a return, not a continue.
+---find---
+                continue
+---replace---
+                return newer
+===END===

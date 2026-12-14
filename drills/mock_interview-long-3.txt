@@ -1,0 +1,426 @@
+===META===
+topic: mock_interview
+level: long
+try: requests.get(BASE + "/warehouse/stock", headers=auth_headers(), params={"offset": 20, "limit": 10}).json()
+===TITLE===
+Inventory reconciler
+===TASK===
+run_reconcile() should read every warehouse stock row, find the products whose shop quantity differs, push the corrections to the shop in batches of at most 5 and report what it did.
+===SETUP===
+import mockhttp
+
+API_KEY = "ops-key-42"
+BASE = "https://ops.example.test"
+_QTY = [12, 0, 7, 40, 3, 18, 25, 9, 0, 14, 6, 31, 2, 11, 50, 8, 4, 22, 1, 16, 27, 5, 13]
+_SHOP_QTY = {"W-003": 9, "W-007": 20, "W-012": 30, "W-015": 55, "W-019": 0, "W-021": 30}
+_POINTS = {"W-002": 5, "W-004": None, "W-009": 5, "W-013": 5, "W-015": None}
+WAREHOUSE = []
+SHOP = {}
+
+
+def reset():
+    WAREHOUSE[:] = [{"sku": "W-%03d" % (n + 1), "qty": str(q), "bin": "A%d" % (n % 6 + 1)} for n, q in enumerate(_QTY)]
+    SHOP.clear()
+    for row in WAREHOUSE[:21]:
+        sku = row["sku"]
+        SHOP[sku] = {"sku": sku, "name": "Item " + sku[2:], "qty": _SHOP_QTY.get(sku, int(row["qty"])), "reorder_point": _POINTS.get(sku, 10)}
+    SHOP["S-900"] = {"sku": "S-900", "name": "Gift card", "qty": 999, "reorder_point": None}
+
+
+def _server(request):
+    if request.headers.get("Authorization") != "Token " + API_KEY:
+        return 401, {"error": "expected the header Authorization: Token <key>"}
+    path, method, q = request.path, request.method, request.query
+    if path == "/warehouse/stock" and method == "GET":
+        try:
+            offset, limit = int(q.get("offset", 0)), min(int(q.get("limit", 5)), 10)
+        except ValueError:
+            return 400, {"error": "offset and limit must be numbers"}
+        if offset < 0 or limit < 1:
+            return 400, {"error": "offset starts at 0 and limit at 1"}
+        return {"rows": [dict(r) for r in WAREHOUSE[offset:offset + limit]], "total": len(WAREHOUSE)}
+    if path == "/shop/products" and method == "GET":
+        return {"products": [dict(p) for p in SHOP.values()]}
+    if path == "/shop/stock/bulk" and method == "POST":
+        body = request.json
+        items = body.get("items") if isinstance(body, dict) else None
+        if not isinstance(items, list) or not items:
+            return 422, {"error": "the JSON body must be an object with a non-empty items list"}
+        if len(items) > 5:
+            return 413, {"error": "at most 5 items per request"}
+        updated, rejected = [], []
+        for item in items:
+            sku, qty = (item.get("sku"), item.get("qty")) if isinstance(item, dict) else (None, None)
+            if sku not in SHOP:
+                rejected.append({"sku": sku, "reason": "unknown sku"})
+            elif not isinstance(qty, int) or isinstance(qty, bool) or qty < 0:
+                rejected.append({"sku": sku, "reason": "qty must be a non-negative integer"})
+            else:
+                SHOP[sku]["qty"] = qty
+                updated.append(sku)
+        return {"updated": updated, "rejected": rejected}
+    return 404, {"error": "no such route: %s %s" % (method, path)}
+
+
+mockhttp.serve(_server)
+reset()
+===CODE===
+"""Reconcile the shop's stock figures with the warehouse.
+
+The warehouse API is the source of truth for quantities. This job reads
+its stock rows a page at a time, compares them with the products the shop
+lists, pushes corrected quantities to the shop in small batches and
+reports what changed. Every request needs "Authorization: Token <key>".
+"""
+import json
+
+import requests
+
+PAGE_SIZE = 10
+MAX_BULK = 5
+
+
+def auth_headers():
+    """Return the headers every request needs."""
+    return {"Authorization": "Token " + API_KEY, "Accept": "application/json"}
+
+
+def fetch_warehouse_rows():
+    """Return every stock row from the warehouse, in sku order.
+
+    GET /warehouse/stock takes the query parameters offset (from 0) and
+    limit (at most 10) and answers {"rows": [...], "total": T}.
+    """
+    rows = []
+    offset = 0
+    while True:
+        params = {"offset": offset, "per_page": PAGE_SIZE}
+        resp = requests.get(BASE + "/warehouse/stock", headers=auth_headers(), params=params)
+        resp.raise_for_status()
+        body = resp.json()
+        rows.extend(body["rows"])
+        offset = PAGE_SIZE
+        if offset >= body["total"]:
+            break
+    return rows
+
+
+def warehouse_levels(rows):
+    """Return {sku: quantity} with every quantity as an int.
+
+    The warehouse sends each row's qty as text, for example "12".
+    """
+    levels = {}
+    for row in rows:
+        levels[row["sku"]] = row["qty"]
+    return levels
+
+
+def bins_for(rows, skus):
+    """Return {sku: bin} for the given skus, leaving out any the warehouse does not stock."""
+    wanted = set(skus)
+    return {row["sku"]: row["bin"] for row in rows if row["sku"] in wanted}
+
+
+def zero_stock(levels):
+    """Return the skus the warehouse has none of, sorted."""
+    return sorted(sku for sku, quantity in levels.items() if quantity == 0)
+
+
+def fetch_shop_products():
+    """Return {sku: product} for every product the shop lists.
+
+    A product looks like {"sku": ..., "name": ..., "qty": 9, "reorder_point": 10}.
+    The shop's qty is an int; reorder_point is an int or None.
+    """
+    resp = requests.get(BASE + "/shop/products", headers=auth_headers())
+    resp.raise_for_status()
+    return {product["sku"]: product for product in resp.json()["products"]}
+
+
+def unlisted(levels, products):
+    """Return the skus the warehouse stocks but the shop does not list, sorted."""
+    return sorted(sku for sku in levels if sku not in products)
+
+
+def not_in_warehouse(levels, products):
+    """Return the skus the shop lists but the warehouse has no row for, sorted."""
+    return sorted(sku for sku in products if sku not in levels)
+
+
+def adjustment(warehouse_qty, shop_qty):
+    """Return what to add to the shop's figure to make it match the warehouse.
+
+    Positive when the warehouse holds more than the shop shows, negative
+    when it holds less: adjustment(12, 9) is 3.
+    """
+    return shop_qty - warehouse_qty
+
+
+def find_mismatches(levels, products):
+    """Return (sku, warehouse_qty, shop_qty) for every listed sku whose figures differ.
+
+    In sku order. Skus the shop does not list are left out.
+    """
+    found = []
+    for sku in sorted(levels):
+        if sku in products and levels[sku] != products[sku]["qty"]:
+            found.append((sku, levels[sku], products[sku]["qty"]))
+    return found
+
+
+def net_change(mismatches):
+    """Return the total of the adjustments: how many units the shop's figures move by."""
+    return sum(adjustment(warehouse_qty, shop_qty) for _, warehouse_qty, shop_qty in mismatches)
+
+
+def build_updates(mismatches):
+    """Return the update the shop needs for each mismatch: its sku and the warehouse quantity."""
+    return [{"sku": sku, "qty": warehouse_qty} for sku, warehouse_qty, _ in mismatches]
+
+
+def needs_reorder(product, quantity):
+    """True when quantity is at or below the product's reorder point.
+
+    A product whose reorder_point is None is made to order and never
+    needs reordering.
+    """
+    return quantity <= product["reorder_point"]
+
+
+def reorder_list(levels, products):
+    """Return the listed skus that need reordering, judged by the warehouse quantity, sorted."""
+    return sorted(sku for sku in levels if sku in products and needs_reorder(products[sku], levels[sku]))
+
+
+def push_batch(items):
+    """Send one batch of updates to the shop and return its answer.
+
+    POST /shop/stock/bulk takes a JSON body {"items": [{"sku": ..., "qty": ...}, ...]}
+    with at most MAX_BULK items. It answers 200 with
+    {"updated": [skus], "rejected": [{"sku": ..., "reason": ...}]}.
+    """
+    payload = json.dumps({"items": items})
+    resp = requests.post(BASE + "/shop/stock/bulk", headers=auth_headers(), json=payload)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def push_updates(updates):
+    """Send all the updates, in order, in batches of at most MAX_BULK.
+
+    Returns {"sent": n, "updated": [...], "rejected": [...]}: how many
+    updates were sent, and the skus and rejections the shop reported.
+    """
+    result = {"sent": 0, "updated": [], "rejected": []}
+    for start in range(0, len(updates), MAX_BULK):
+        batch = updates[start:start + MAX_BULK]
+        answer = push_batch(batch)
+        result["sent"] += MAX_BULK
+        result["updated"].extend(answer["updated"])
+        result["rejected"].extend(answer["rejected"])
+    return result
+
+
+def summary_lines(report):
+    """Return the report as text lines."""
+    lines = ["%d warehouse rows, %d mismatches, net change %+d" % (report["rows"], len(report["mismatches"]), report["net_change"])]
+    lines.append("sent %d, updated %d, rejected %d" % (report["sent"], len(report["updated"]), len(report["rejected"])))
+    lines.append("not listed in the shop: %s" % (", ".join(report["unlisted"]) or "none"))
+    lines.append("reorder: %s" % (", ".join(report["reorder"]) or "none"))
+    return lines
+
+
+def report_json(report):
+    """Return the report as JSON text with its keys in a fixed order."""
+    return json.dumps(report, sort_keys=True)
+
+
+def run_reconcile():
+    """Run the whole job and return a report dict.
+
+    Keys: rows (count of warehouse rows), mismatches (skus), net_change,
+    sent, updated and rejected (from push_updates), unlisted and reorder
+    (skus).
+    """
+    rows = fetch_warehouse_rows()
+    levels = warehouse_levels(rows)
+    products = fetch_shop_products()
+    mismatches = find_mismatches(levels, products)
+    pushed = push_updates(build_updates(mismatches))
+    return {
+        "rows": len(rows),
+        "mismatches": [sku for sku, _, _ in mismatches],
+        "net_change": net_change(mismatches),
+        "sent": pushed["sent"],
+        "updated": pushed["updated"],
+        "rejected": pushed["rejected"],
+        "unlisted": unlisted(levels, products),
+        "reorder": reorder_list(levels, products),
+    }
+
+
+if __name__ == "__main__":
+    rows = fetch_warehouse_rows()
+    print("warehouse rows:", len(rows), "| first:", rows[0])
+    levels = warehouse_levels(rows)
+    products = fetch_shop_products()
+    print("mismatches:", find_mismatches(levels, products))
+    print("out of stock:", zero_stock(levels), "| shop only:", not_in_warehouse(levels, products))
+    report = run_reconcile()
+    print("\n".join(summary_lines(report)))
+    print("left to fix:", find_mismatches(warehouse_levels(fetch_warehouse_rows()), fetch_shop_products()))
+===HELPERS===
+requests (the real library)
+    Calls go to this drill's fake operations API. Nothing leaves the page.
+BASE, API_KEY
+    "https://ops.example.test" and a valid key. Every request needs "Authorization: Token <API_KEY>" (else 401).
+GET /warehouse/stock     -> 200 {"rows": [{"sku": "W-001", "qty": "12", "bin": "A1"}, ...], "total": 23}
+                            query parameters: offset (from 0) and limit (default 5, at most 10).
+                            A query parameter the API does not know is ignored without an error.
+GET /shop/products       -> 200 {"products": [{"sku": ..., "name": ..., "qty": 9, "reorder_point": 10}, ...]}, all at once
+POST /shop/stock/bulk    -> 200 {"updated": [skus], "rejected": [{"sku": ..., "reason": ...}]}
+                            JSON body: an object {"items": [{"sku": ..., "qty": int}, ...]} with 1 to 5 items.
+                            413 for more than 5 items, 422 when the body is not such an object.
+WAREHOUSE
+    The warehouse's 23 rows, W-001 to W-023. Quantities are strings.
+SHOP
+    {sku: product} for the shop's 22 products: W-001 to W-021 and S-900. Six quantities differ from the warehouse.
+mockhttp.calls
+    The requests received so far: mockhttp.calls[-1].method, .url, .json. More than 300 requests in one run raises RuntimeError.
+===TESTS===
+_MISMATCHES = [("W-003", 7, 9), ("W-007", 25, 20), ("W-012", 31, 30), ("W-015", 50, 55), ("W-019", 1, 0), ("W-021", 27, 30)]
+
+
+def _levels():
+    return {row["sku"]: int(row["qty"]) for row in WAREHOUSE}
+
+
+def test_fetch_reads_every_row_once():
+    got = [row["sku"] for row in fetch_warehouse_rows()]
+    assert got == ["W-%03d" % n for n in range(1, 24)], "expected W-001 to W-023 once each, got %d rows: %r" % (len(got), got[:12])
+    assert len(mockhttp.calls) == 3, "23 rows at 10 a page should take 3 requests, took %d" % len(mockhttp.calls)
+
+
+def test_levels_are_ints():
+    levels = warehouse_levels(WAREHOUSE)
+    assert levels["W-001"] == 12 and levels["W-002"] == 0, "quantities should be ints: W-001 is %r" % (levels["W-001"],)
+    assert zero_stock(levels) == ["W-002", "W-009"], "zero_stock should find W-002 and W-009, got %r" % (zero_stock(levels),)
+
+
+def test_find_mismatches():
+    got = find_mismatches(warehouse_levels(WAREHOUSE), fetch_shop_products())
+    assert got == _MISMATCHES, "expected the six mismatches, got %d: %r" % (len(got), got[:4])
+
+
+def test_adjustment_sign():
+    assert adjustment(12, 9) == 3 and adjustment(4, 10) == -6 and adjustment(5, 5) == 0, "adjustment(12, 9) should be 3, got %r" % (adjustment(12, 9),)
+    assert net_change(_MISMATCHES) == -3, "net change should be -3, got %r" % (net_change(_MISMATCHES),)
+
+
+def test_needs_reorder():
+    assert needs_reorder({"reorder_point": 10}, 10) and not needs_reorder({"reorder_point": 10}, 11), "at or below the point means reorder"
+    assert needs_reorder({"reorder_point": None}, 0) is False, "a product with no reorder point never needs reordering"
+
+
+def test_reorder_list():
+    got = reorder_list(_levels(), dict(SHOP))
+    assert got == ["W-002", "W-003", "W-005", "W-008", "W-009", "W-011", "W-013", "W-016", "W-017", "W-019"], "reorder list is off: %r" % (got,)
+
+
+def test_push_batch():
+    answer = push_batch([{"sku": "W-003", "qty": 7}])
+    assert answer == {"updated": ["W-003"], "rejected": []} and SHOP["W-003"]["qty"] == 7, "the shop should now show 7 for W-003: %r" % (answer,)
+
+
+def test_push_updates_counts_what_was_sent():
+    updates = build_updates(_MISMATCHES) + [{"sku": "W-999", "qty": 1}]
+    result = push_updates(updates)
+    assert result["sent"] == 7, "7 updates were sent, the result says %r" % (result["sent"],)
+    assert result["updated"] == [m[0] for m in _MISMATCHES] and result["rejected"] == [{"sku": "W-999", "reason": "unknown sku"}], "updated or rejected is off: %r" % (result,)
+    assert [len(c.json["items"]) for c in mockhttp.calls] == [5, 2], "expected batches of 5 and 2"
+
+
+def test_run_reconcile():
+    report = run_reconcile()
+    assert report["rows"] == 23 and report["mismatches"] == [m[0] for m in _MISMATCHES], "rows or mismatches are off: %r" % (report,)
+    assert (report["net_change"], report["sent"], len(report["updated"]), report["rejected"]) == (-3, 6, 6, []), "the numbers are off: %r" % (report,)
+    assert find_mismatches(_levels(), dict(SHOP)) == [], "after the run the shop should match the warehouse"
+
+
+def test_small_helpers():
+    levels = _levels()
+    assert unlisted(levels, SHOP) == ["W-022", "W-023"] and not_in_warehouse(levels, SHOP) == ["S-900"], "unlisted or not_in_warehouse is off"
+    assert bins_for(WAREHOUSE, ["W-002", "X-1"]) == {"W-002": "A2"} and report_json({"b": 1, "a": 2}) == '{"a": 2, "b": 1}', "bins_for or report_json is off"
+    assert summary_lines({"rows": 2, "mismatches": ["a"], "net_change": 3, "sent": 1, "updated": ["a"], "rejected": [], "unlisted": [], "reorder": ["a"]})[0] == "2 warehouse rows, 1 mismatches, net change +3", "summary_lines is off"
+===REVIEW===
+purpose: A reconciliation job between a warehouse and a shop: it pages through the warehouse's stock rows, converts the quantities, compares them with the shop's product list, pushes the corrected quantities in batches of five and reports mismatches, rejections, unlisted items and what needs reordering.
+better: Advance the offset by the number of rows actually received, and stop on an empty page as well, so a changed page size or a shrinking table cannot skip rows or loop forever.
+better: Act on the shop's "rejected" list: today a rejected update is reported but the run still looks like a success.
+better: Convert and validate each warehouse row in one function (sku format, non-negative int quantity) and fail loudly on a bad row.
+better: Add a dry-run mode that reports the updates without sending them, and a guard against a suspiciously large net change.
+===BUG===
+type: api_calls
+summary: sends per_page, but the API's parameter is called limit
+runtime: The API ignores the unknown per_page parameter and falls back to its default of 5 rows. The code still advances the offset by 10, so it reads rows 0 to 4, 10 to 14 and 20 to 22: 13 of the 23 rows, with W-006 to W-010 and W-016 to W-020 silently missing. No error from the API.
+explain: A query parameter with the wrong name is not an error to most APIs, it is just ignored. The documented name is limit.
+---find---
+        params = {"offset": offset, "per_page": PAGE_SIZE}
+---replace---
+        params = {"offset": offset, "limit": PAGE_SIZE}
+===BUG===
+type: pagination
+summary: assigns the offset instead of adding to it
+runtime: After the first page offset becomes 10, and after every later page it is set to 10 again. 10 >= 23 is never true, so the loop requests the same page forever until the fake API's guard stops it with RuntimeError: more than 300 HTTP requests in one run (infinite loop?).
+explain: The offset has to move forward by a page each time: offset += PAGE_SIZE. With = it never gets past the second page.
+---find---
+        offset = PAGE_SIZE
+---replace---
+        offset += PAGE_SIZE
+===BUG===
+type: types
+summary: quantities are stored as the strings the warehouse sends
+runtime: levels["W-001"] is "12", not 12. find_mismatches compares "12" != 12, which is always true, so all 21 listed products are reported as mismatches, and the shop then rejects every update with "qty must be a non-negative integer". zero_stock finds nothing because "0" == 0 is false. No exception.
+explain: The docstring promises ints. A string never equals a number in Python, so the conversion has to happen where the dict is built: int(row["qty"]).
+---find---
+        levels[row["sku"]] = row["qty"]
+---replace---
+        levels[row["sku"]] = int(row["qty"])
+===BUG===
+type: docstring_contract
+summary: the adjustment has the opposite sign to the one documented
+runtime: adjustment(12, 9) returns -3 where the docstring says 3. net_change adds these up, so the report shows a net change of +3 for a run that really moves the shop's figures by -3. No exception.
+explain: "What to add to the shop's figure" is warehouse minus shop. The subtraction is the wrong way round.
+---find---
+    return shop_qty - warehouse_qty
+---replace---
+    return warehouse_qty - shop_qty
+===BUG===
+type: types
+summary: compares a quantity with a reorder point that can be None
+runtime: W-004 and W-015 have reorder_point None. needs_reorder evaluates 40 <= None and raises TypeError: '<=' not supported between instances of 'int' and 'NoneType', which stops reorder_list and the whole run.
+explain: None cannot be ordered against a number. The docstring says such products never need reordering, so test for None first.
+---find---
+    return quantity <= product["reorder_point"]
+---replace---
+    return product["reorder_point"] is not None and quantity <= product["reorder_point"]
+===BUG===
+type: api_calls
+summary: encodes the body as JSON twice
+runtime: json.dumps turns the payload into a string, and json= then encodes that string again. The shop receives a JSON string, not an object, answers 422 ("the JSON body must be an object ..."), and raise_for_status() raises requests.HTTPError: 422 Client Error. Nothing is updated.
+explain: json= does the encoding itself, so it must be given the dict. Encoding by hand belongs with data= (plus a Content-Type header), not with json=.
+---find---
+    payload = json.dumps({"items": items})
+    resp = requests.post(BASE + "/shop/stock/bulk", headers=auth_headers(), json=payload)
+---replace---
+    resp = requests.post(BASE + "/shop/stock/bulk", headers=auth_headers(), json={"items": items})
+===BUG===
+type: batching
+summary: counts a full batch even when the last batch is partial
+runtime: With 7 updates the batches hold 5 and 2 items, but sent grows by 5 each time, so the result says 10 were sent. With the six real mismatches it says 10 as well, where 6 went out. The updates themselves are sent correctly.
+explain: The count has to follow what was actually in the batch: len(batch).
+---find---
+        result["sent"] += MAX_BULK
+---replace---
+        result["sent"] += len(batch)
+===END===

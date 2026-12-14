@@ -1,0 +1,1123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Python bug drills</title>
+<meta name="description" content="Practice for debugging interviews: Python files with planted bugs. Find the line, say what happens at runtime, fix it, and check your fix against a hidden test. Everything runs in your browser.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&amp;family=Instrument+Sans:wght@400..700&amp;family=JetBrains+Mono:ital,wght@0,400..700;1,400..700&amp;display=swap">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+<style>
+:root{ /* A cool ink-on-paper workbench with one loud mark, highlighter yellow, on the task line and the primary action. Left: task, editor, output. Right: your answer and the key. */
+  --bg:#ECEFF4;--surface:#FFFFFF;--inset:#F4F6FA;--ink:#131A2A;--muted:#5A6578;--line:#D3D9E4;--mark:#FFD84A;--mark-ink:#1B1600;
+  --pass:#157A47;--pass-bg:#E2F4EA;--fail:#BE3027;--fail-bg:#FBE9E7;--sel:#CFE0FF;--active:rgba(255,216,74,.26);--flash:rgba(255,216,74,.55);
+  --kw:#7A3EC8;--fn:#0B62C4;--str:#1F7A4D;--num:#B5560B;--com:#7C8798;--bi:#0E7C86;--meta:#8A5D00;
+  --display:"Bricolage Grotesque","Avenir Next","Segoe UI",system-ui,sans-serif;--body:"Instrument Sans","Segoe UI",system-ui,-apple-system,sans-serif;--mono:"JetBrains Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0B101A;--surface:#121927;--inset:#0E1420;--ink:#E7EBF3;--muted:#93A0B6;--line:#253048;--mark:#FFD84A;--mark-ink:#1B1600;--pass:#56C990;--pass-bg:#12301F;--fail:#FF8279;--fail-bg:#3A1917;--sel:#2A3C63;--active:rgba(255,216,74,.09);--flash:rgba(255,216,74,.28);--kw:#C4A1FF;--fn:#7DB7FF;--str:#8FD6A8;--num:#F2A96B;--com:#71809A;--bi:#6FD3DC;--meta:#E3C16F;color-scheme:dark}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.5 var(--body);display:flex;flex-direction:column;overflow:hidden}
+button,select,textarea,input{font:inherit;color:inherit}
+[hidden]{display:none!important}
+:focus-visible{outline:2px solid var(--fn);outline-offset:2px}
+.btn{height:32px;padding:0 13px;border-radius:8px;border:1px solid var(--line);background:var(--surface);cursor:pointer;font-weight:600;font-size:13.5px;white-space:nowrap}
+.btn:hover:not(:disabled){border-color:var(--muted)} .btn:disabled{opacity:.5;cursor:not-allowed}
+.btn.primary{background:var(--mark);border-color:transparent;color:var(--mark-ink)} .btn.primary:hover:not(:disabled){border-color:var(--mark-ink)}
+.btn.quiet{border-color:transparent;background:transparent;color:var(--muted);font-weight:500}
+.btn.small{height:26px;padding:0 9px;font-size:12.5px}
+.label{font:600 11.5px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.grow{flex:1}
+.sub{font-size:12.5px;color:var(--muted)}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+
+.top{display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap;padding:10px 16px;background:var(--surface);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:9px;margin-right:6px}
+.brand h1{font:700 20px/1 var(--display);letter-spacing:-.01em;margin:0}
+.picker{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1 1 auto;min-width:0}
+#topic{width:240px} #level{width:252px}
+select,input[type=text],input[type=number]{height:32px;border-radius:8px;border:1px solid var(--line);background:var(--surface);color:inherit;padding:0 8px;font:13.5px var(--body);max-width:100%}
+.view{display:flex;gap:0;margin-left:auto} .view .btn{padding:0 8px;font-size:12.5px}
+
+.session{display:flex;align-items:center;gap:6px 22px;flex-wrap:wrap;padding:7px 16px;border-bottom:1px solid var(--line);font-size:13px;color:var(--muted)}
+.session b{color:var(--ink);font-variant-numeric:tabular-nums;font-weight:650}
+.session .found b{font:700 17px/1 var(--display);margin-right:3px}
+.session .grp{display:inline-flex;align-items:center;gap:7px;flex-wrap:wrap}
+.tag{border:1px solid var(--line);border-radius:999px;padding:1px 9px;color:var(--ink);font-size:12.5px;background:var(--surface);font-variant-numeric:tabular-nums}
+.tag.miss{border-color:var(--fail);color:var(--fail)}
+.session .btn{height:26px;font-size:12.5px;margin-left:auto}
+
+.work{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1.5fr) minmax(340px,1fr);gap:12px;padding:12px 16px 16px}
+.left{display:grid;grid-template-rows:auto minmax(120px,1.7fr) 12px minmax(0,1fr);min-height:0;min-width:0}
+.split{cursor:row-resize;display:grid;place-items:center;touch-action:none;border-radius:6px}
+.split::before{content:"";width:48px;height:4px;border-radius:2px;background:var(--line)}
+.split:hover::before,.split:focus-visible::before,.split.drag::before{background:var(--muted)}
+.pane{background:var(--surface);border:1px solid var(--line);border-radius:10px;display:flex;flex-direction:column;min-height:0;min-width:0;overflow:hidden}
+.panehead{display:flex;align-items:center;gap:8px 10px;padding:6px 8px 6px 14px;border-bottom:1px solid var(--line);min-height:46px;flex-wrap:wrap}
+
+.task{padding:2px 2px 0;margin-bottom:10px}
+.taskmeta{display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;font-size:12.5px;color:var(--muted)}
+.taskmeta strong{color:var(--ink);font-weight:650} .taskmeta .btn{height:24px;font-size:12.5px;padding:0 6px}
+.tasktext{font:600 19px/1.55 var(--display);margin:6px 0 0;max-width:74ch;text-wrap:balance}
+.tasktext mark{background:none;color:#8A5A00;padding:0}
+@media (prefers-color-scheme:dark){.tasktext mark{color:var(--mark)}}
+.chip{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:1px 9px;font-size:12px;border:1px solid var(--line)}
+.chip.ok{color:var(--pass);border-color:var(--pass)} .chip.warn{color:var(--ink);border-style:dashed;border-color:var(--muted)} .chip.no{color:var(--fail);border-color:var(--fail)}
+
+.edwrap{position:relative;flex:1;min-height:0}
+#code{display:block;width:100%;height:100%;border:0;resize:none;padding:12px 16px;font:13.5px/1.6 var(--mono);background:var(--surface);color:var(--ink);white-space:pre;tab-size:4;outline:none}
+.CodeMirror{position:absolute;inset:0;height:auto;font:13.5px/1.6 var(--mono);background:var(--surface);color:var(--ink)}
+.CodeMirror-gutters{background:var(--surface);border-right:1px solid var(--line)}
+.CodeMirror-linenumber{color:var(--muted);padding:0 10px 0 12px;min-width:30px}
+.CodeMirror-cursor{border-left:2px solid var(--ink)}
+.CodeMirror-selected,.CodeMirror-focused .CodeMirror-selected{background:var(--sel)}
+.CodeMirror-activeline-background{background:var(--active)}
+.CodeMirror-activeline .CodeMirror-linenumber{color:var(--ink);font-weight:700}
+.CodeMirror .hitline{background:var(--flash)}
+div.CodeMirror span.CodeMirror-matchingbracket{color:inherit;outline:1px solid var(--muted)}
+.cm-s-drill .cm-keyword{color:var(--kw)} .cm-s-drill .cm-def{color:var(--fn)} .cm-s-drill .cm-string{color:var(--str)} .cm-s-drill .cm-number{color:var(--num)}
+.cm-s-drill .cm-comment{color:var(--com);font-style:italic} .cm-s-drill .cm-builtin{color:var(--bi)} .cm-s-drill .cm-meta{color:var(--meta)}
+
+.output{background:var(--inset)}
+.tabs{display:inline-flex;gap:2px}
+.tab{height:30px;padding:0 10px;border:0;border-radius:7px;background:transparent;cursor:pointer;font:600 11.5px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.tab.on{background:var(--surface);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line)}
+#outSum{flex:1 1 60px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pystat{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);white-space:nowrap}
+.pystat::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.pystat.ready::before{background:var(--pass)} .pystat.failed::before{background:var(--fail)}
+.out{flex:1;min-height:0;overflow:auto;padding:12px 14px;font:13px/1.6 var(--mono)}
+.out pre{margin:0;font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}
+.out .tb{color:var(--fail)} .out .dim{color:var(--muted)} .out .expr{color:var(--fn);margin-top:6px} .out .expr:first-child{margin-top:0}
+.out .say{font:13.5px/1.5 var(--body);margin:0 0 8px} .out pre + .say{margin-top:12px}
+.verdict{display:flex;align-items:center;gap:8px;font:650 14px/1.4 var(--body);padding:8px 12px;border-radius:8px;margin-bottom:10px}
+.verdict.pass{background:var(--pass-bg);color:var(--pass)} .verdict.fail{background:var(--fail-bg);color:var(--fail)}
+.checks{list-style:none;margin:0 0 8px;padding:0;display:flex;flex-wrap:wrap;gap:4px 16px}
+.checks .ok{color:var(--pass)} .checks .no{color:var(--fail)}
+.spoil{font:13px/1.5 var(--body);margin-top:4px} .spoil summary{cursor:pointer;color:var(--muted)} .spoil ul{margin:6px 0 0;padding-left:18px}
+.wrap{margin-top:10px;padding-top:8px;border-top:1px solid var(--line)} .wrap summary{color:var(--ink)} .wrap p{margin:8px 0 0}
+.console{display:flex;align-items:center;gap:8px;padding:7px 8px 7px 14px;border-top:1px solid var(--line);background:var(--surface)}
+.console .prompt{font:700 13px var(--mono);color:var(--muted)}
+.console input{flex:1;min-width:0;height:30px;font:13px var(--mono)}
+.console .btn{height:30px}
+
+.clock{font:600 13px var(--mono);color:var(--muted);font-variant-numeric:tabular-nums;padding-right:6px}
+.log{flex:1;min-height:0;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:12px}
+.e{max-width:100%;overflow-wrap:anywhere;font-size:14px}
+.e.note{align-self:center;text-align:center;font-size:12.5px;color:var(--muted);max-width:52ch}
+.e.try{align-self:flex-end;max-width:92%;background:var(--inset);border:1px solid var(--line);border-radius:12px 12px 3px 12px;padding:8px 12px}
+.e.try .who{display:block;margin-bottom:4px}
+.e.try p{margin:0;white-space:pre-wrap} .e.try p + p{margin-top:4px}
+.e.say{border-left:3px solid var(--line);padding:2px 0 2px 12px}
+.e.say.miss{border-color:var(--fail)} .e.say.hit{border-color:var(--pass)} .e.say.nudge{border-color:var(--mark)}
+.e.say p{margin:0} .e.say .who{display:block;margin-bottom:4px}
+.card{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--surface)}
+.card.first_try,.card.after_nudge{border-color:var(--pass)} .card.missed{border-color:var(--fail)}
+.cardhead{display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap;margin-bottom:6px}
+.cardhead strong{font:650 14px/1.3 var(--body)}
+.card p{margin:0 0 6px} .card .k{font:600 11.5px/1 var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin-right:6px}
+.diff{font:12.5px/1.55 var(--mono);background:var(--inset);border:1px solid var(--line);border-radius:8px;padding:6px 0;margin:0 0 8px;overflow-x:auto}
+.diff div{padding:0 10px;white-space:pre}
+.diff .del{color:var(--fail);background:var(--fail-bg)} .diff .add{color:var(--pass);background:var(--pass-bg)}
+.mine{border-top:1px dashed var(--line);margin-top:8px;padding-top:8px;color:var(--muted);font-size:13px}
+.mine p{margin:0 0 4px;white-space:pre-wrap} .mine b{color:var(--ink);font-weight:600}
+.flags{list-style:none;margin:6px 0 0;padding:0;display:grid;gap:4px;font-size:13px}
+.flags li{padding-left:16px;position:relative} .flags li::before{content:"";position:absolute;left:2px;top:.55em;width:7px;height:7px;border-radius:2px;background:var(--mark);border:1px solid var(--mark-ink)}
+.flags li.good::before{background:var(--pass);border-color:var(--pass)}
+.ask{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;font-size:13px}
+.cardrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px}
+.compose{border-top:1px solid var(--line);padding:10px;display:grid;gap:6px}
+.compose .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.compose textarea{width:100%;resize:vertical;border:1px solid var(--line);border-radius:8px;background:var(--surface);padding:7px 10px;height:58px;min-height:40px;max-height:160px;line-height:1.45}
+#ansLine{width:92px;font-family:var(--mono)}
+.compose .err{color:var(--fail);font-size:12.5px}
+
+dialog{border:1px solid var(--line);border-radius:12px;background:var(--surface);color:var(--ink);padding:0;width:min(760px,calc(100vw - 24px));max-height:min(86vh,900px)}
+dialog::backdrop{background:rgba(10,14,24,.5)}
+.dlg{display:flex;flex-direction:column;max-height:min(86vh,900px)}
+.dlghead{display:flex;align-items:center;gap:10px;padding:12px 12px 12px 18px;border-bottom:1px solid var(--line)}
+.dlghead h2{font:700 18px/1.2 var(--display);margin:0}
+.dlgbody{overflow:auto;padding:6px 18px 18px}
+.dlgbody h3{font:600 11.5px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin:18px 0 6px}
+.dlgbody p{margin:10px 0;max-width:68ch}
+.rowbtn{display:flex;align-items:center;gap:10px;width:100%;text-align:left;border:0;border-top:1px solid var(--line);background:transparent;padding:7px 4px;cursor:pointer;font-size:14px}
+.rowbtn:hover{background:var(--inset)} .rowbtn .size{width:74px;flex:none;color:var(--muted);font-size:12.5px} .rowbtn .name{flex:1;min-width:0} .rowbtn .st{flex:none;font-size:12.5px;color:var(--muted)}
+.rowbtn.cur .name{font-weight:650}
+.fatal{margin:40px auto;max-width:60ch;padding:0 20px}
+@media (max-width:900px){html,body{height:auto}body{display:block;overflow:auto}.work,.left{display:flex;flex-direction:column}.split{display:none}.editor{height:440px;margin-bottom:10px}.output{height:360px}.answer{height:auto}.log{flex:none;max-height:70vh;min-height:90px}#topic,#level{width:100%}}
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">
+    <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><rect x="1" y="1" width="20" height="20" rx="5" style="fill:var(--mark)"/><circle cx="8" cy="11" r="3.2" style="fill:var(--mark-ink)"/><rect x="13.5" y="6" width="2" height="10" rx="1" style="fill:var(--mark-ink)"/></svg>
+    <h1>Python bug drills</h1>
+  </div>
+  <div class="picker">
+    <label class="sr" for="topic">Topic</label>
+    <select id="topic"></select>
+    <label class="sr" for="level">Size</label>
+    <select id="level">
+      <option value="drill">Drill: 10–20 lines, 1 bug</option>
+      <option value="file">File: 50–80 lines, 2–3 bugs</option>
+      <option value="long">Long: 200–400 lines, 5–8 bugs</option>
+    </select>
+    <button class="btn primary" id="next" type="button">Next drill</button>
+    <span class="sub" id="poolNote"></span>
+    <button class="btn" id="browseBtn" type="button">All drills</button>
+  </div>
+  <div class="view"><button class="btn quiet" id="toggleTask" type="button" aria-pressed="false">Hide task line</button><button class="btn quiet" id="toggleScore" type="button" aria-pressed="false">Hide score bar</button><button class="btn quiet" id="aboutBtn" type="button">How it works</button></div>
+</header>
+
+<section class="session" id="session" aria-label="Score">
+  <span class="found"><b id="scFound">0 / 0</b>bugs found</span>
+  <span><b id="scFirst">0</b> first try</span>
+  <span><b id="scNudge">0</b> after a nudge</span>
+  <span><b id="scMissed">0</b> missed</span>
+  <span><b id="scFix">0</b> fixes confirmed</span>
+  <span><b id="scDone">0</b> drills finished</span>
+  <span class="grp"><span>Missed types</span><span class="grp" id="weakList"><span class="tag">none yet</span></span></span>
+  <span class="grp"><span>Delivery</span><span class="grp" id="habitList"><span class="tag">nothing flagged</span></span></span>
+  <button class="btn quiet" id="resetAll" type="button">Reset progress</button>
+</section>
+
+<main class="work" id="work">
+  <div class="left" id="left">
+    <section class="task" id="taskBox" aria-label="Current drill">
+      <div class="taskmeta"><strong id="drillLabel"></strong><span id="drillFacts"></span><span class="chip ok" id="doneChip" hidden></span><span class="grow"></span><button class="btn quiet" id="resetCode" type="button">Reset code</button></div>
+      <p class="tasktext" id="taskLine"><mark id="taskText"></mark></p>
+    </section>
+
+    <section class="pane editor" aria-label="Code editor">
+      <div class="edwrap" id="edwrap"><textarea id="code" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Python code"></textarea></div>
+    </section>
+    <div class="split" id="split" role="separator" aria-orientation="horizontal" aria-label="Console height. Drag, or use the up and down arrow keys." tabindex="0" title="Drag to resize the console. Double-click to reset."></div>
+
+    <section class="pane output" id="outPane" aria-label="Output and console">
+      <div class="panehead"><div class="tabs" role="tablist"><button class="tab" id="tabOut" role="tab" type="button" aria-selected="false">Output</button><button class="tab on" id="tabHelp" role="tab" type="button" aria-selected="true">Helpers and data</button></div><span class="sub" id="outSum"></span><span class="pystat" id="pyStat">Loading Python</span><button class="btn" id="run" type="button" title="Ctrl or Cmd + Enter in the editor">&#9654; Run</button><button class="btn" id="check" type="button" title="Runs the hidden test on the code in the editor.">Check my fix</button></div>
+      <div class="out" id="out" aria-live="polite" hidden></div>
+      <div class="out" id="help"></div>
+      <form class="console" id="consoleForm"><label class="prompt" for="expr">&gt;&gt;&gt;</label><input id="expr" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Try a call against your code"><button class="btn" id="evalBtn" type="submit">Evaluate</button></form>
+    </section>
+  </div>
+
+  <section class="pane answer" aria-label="Your answer and the answer key">
+    <div class="panehead"><span class="label">Your answer</span><span class="sub" id="bugNote"></span><button class="btn quiet small" id="howMany" type="button" hidden>How many are there?</button><span class="grow"></span><span class="clock" id="clock" title="Time spent on this file while the page was open">00:00</span></div>
+    <div class="log" id="log"></div>
+    <p class="sr" id="say" role="status"></p>
+    <form class="compose" id="ansForm">
+      <div class="row"><label class="label" for="ansLine">Line</label><input id="ansLine" type="number" min="1" step="1" inputmode="numeric" placeholder="e.g. 12"><button class="btn quiet small" id="useCursor" type="button" title="Fill in the line the editor's cursor is on">Use cursor line</button><span class="err" id="ansErr" role="alert"></span></div>
+      <label class="label" for="ansRun">At runtime</label>
+      <textarea id="ansRun" placeholder="What happens when this runs: the wrong value, the exception, the loop that never ends."></textarea>
+      <label class="label" for="ansFix">Fix</label>
+      <textarea id="ansFix" placeholder="What you would change."></textarea>
+      <div class="row"><button class="btn quiet" id="stuck" type="button">I'm stuck</button><span class="grow"></span><button class="btn primary" id="submit" type="submit">Check my answer</button></div>
+    </form>
+  </section>
+</main>
+
+<dialog id="browse" aria-labelledby="browseTitle">
+  <div class="dlg">
+    <div class="dlghead"><h2 id="browseTitle">All drills</h2><span class="sub" id="browseSum"></span><span class="grow"></span><button class="btn" id="browseClose" type="button">Close</button></div>
+    <div class="dlgbody" id="browseBody"></div>
+  </div>
+</dialog>
+
+<dialog id="about" aria-labelledby="aboutTitle">
+  <div class="dlg">
+    <div class="dlghead"><h2 id="aboutTitle">How it works</h2><span class="grow"></span><button class="btn" id="aboutClose" type="button">Close</button></div>
+    <div class="dlgbody">
+      <p>Each drill is a Python file with planted bugs, the kind a debugging interview hands you. For every bug, give an answer in three parts: <b>the line</b>, <b>what happens at runtime</b>, and <b>the fix</b>.</p>
+      <p>Press <b>Check my answer</b> and the page compares your line with the answer key. A right line shows the key next to what you wrote. A wrong line gets feedback and one nudge; a second wrong line shows the answer and counts as missed. Nothing reads your explanation except a few plain rules (length, hedging words, whether you named the runtime effect), so compare it with the key yourself and mark it honestly.</p>
+      <p><b>Run</b> executes the code in the editor after the drill's setup cell, which defines the fake helpers and sample data listed under Helpers and data. The console line tries one call against a fresh copy of your code. <b>Check my fix</b> runs a hidden test: it fails on the file as shipped and passes once every bug is fixed. Add print() calls, call things by hand, and narrate as you would in the room.</p>
+      <p>Long files end the way the interview does: say what the file is for and name two things you would improve, then open the wrap-up notes to compare.</p>
+      <p class="sub">Python runs in your browser (Pyodide), so nothing you type leaves the page. Score and progress are kept in this browser only. Code can import the standard library plus requests, dateutil, attrs, tenacity, more_itertools and typing_extensions; requests reaches only a drill's fake server.</p>
+    </div>
+  </div>
+</dialog>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/python/python.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/selection/active-line.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/matchbrackets.min.js"></script>
+<script src="drills.js"></script>
+<script src="harness.js"></script>
+<script>
+(() => {
+"use strict";
+
+/* ------------------------------------------------------------------ data and constants */
+const DRILLS = (Array.isArray(window.DRILLS) ? window.DRILLS : []).filter((d) => d && typeof d.id === "string" && typeof d.code === "string" && Array.isArray(d.bugs) && d.bugs.length);
+const HARNESS_PY = typeof window.HARNESS_PY === "string" ? window.HARNESS_PY : "";
+const BY_ID = new Map(DRILLS.map((d) => [d.id, d]));
+const STORE_KEY = "python-bug-drills.standalone.v1";
+const PY_CDN = "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/"; // the Python runtime, unless a py/ folder sits beside this page
+const PY_OWN = new URL("py/", document.baseURI).href;
+const TYPES = {
+  pagination: "Loops and pagination", batching: "Batching", api_calls: "HTTP requests and APIs", retries_limits: "Retries, limits and caching",
+  web_crawler: "Web crawler", dicts_json: "Dictionaries and JSON", parsing: "Parsing messy text and CSV", types: "Types and None",
+  docstring_contract: "Functions and their contracts", error_handling: "Error handling", mutable_state: "Shared mutable state",
+  loops_scope: "Loops, scope and closures", boundaries: "Boundaries and off-by-one", numbers_money: "Numbers, rounding and money",
+  dates_times: "Dates and times", business_rules: "Business rules and specs",
+};
+const MOCK = "mock_interview"; // long files that mix bug types the way the real round does; a kind of file, never a bug type
+const TOPIC_GROUPS = [
+  ["APIs and data", ["pagination", "batching", "api_calls", "retries_limits", "web_crawler", "dicts_json", "parsing"]],
+  ["Python and logic", ["types", "docstring_contract", "error_handling", "mutable_state", "loops_scope", "boundaries", "numbers_money", "dates_times", "business_rules"]],
+];
+const SIZES = ["drill", "file", "long"];
+const LEVELS = { drill: { label: "Drill", said: "1 bug" }, file: { label: "File", said: "2 or 3 bugs" }, long: { label: "Long file", said: "5 to 8 bugs" } };
+const LEVEL_TEXT = { drill: "Drill: 10–20 lines, 1 bug", file: "File: 50–80 lines, 2–3 bugs", long: "Long: 200–400 lines, 5–8 bugs" };
+const RESULT_TEXT = { first_try: "found first try", after_nudge: "found after a nudge", missed: "missed" };
+const HABITS = { rambling: "long answers", hedging: "hedging", skipped_runtime: "runtime effect off or missing" };
+const HEDGES = ["i think", "i guess", "i believe", "i suppose", "maybe", "probably", "perhaps", "possibly", "kind of", "sort of", "might be", "may be", "could be", "not sure", "it seems", "seems like", "something like"];
+const LIBS_NOTE = "Importable here: the Python standard library plus requests, dateutil, attrs, tenacity, more_itertools and typing_extensions. requests reaches only a drill's fake server, so nothing leaves the page.";
+const CONSOLE_NOTE = "The console line below runs one expression or statement against a fresh copy of your code, without the demo block.";
+const topicName = (key) => (key === MOCK ? "Mock interview" : TYPES[key] || key);
+
+/* ------------------------------------------------------------------ small helpers */
+const $ = (id) => document.getElementById(id);
+function el(tag, cls, text) { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; }
+const plural = (n, w) => n + " " + w + (n === 1 ? "" : "s");
+const rstrip = (l) => l.replace(/\s+$/, "");
+const words = (s) => (String(s).trim().match(/\S+/g) || []).length;
+const clockText = (secs) => { const m = Math.floor(secs / 60), s = secs % 60; return (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s; };
+
+/* ------------------------------------------------------------------ drill text: where a bug is, and applying its fix */
+function locate(code, bug) { // the 1-based line where the bug's "find" block sits, when it sits in exactly one place
+  const C = String(code).split("\n").map(rstrip), F = String(bug.find || "").split("\n").map(rstrip);
+  if (!F.join("").trim()) return { line: 0, count: 0, len: 0 };
+  const hits = [];
+  for (let i = 0; i + F.length <= C.length; i++) { let ok = true; for (let k = 0; k < F.length; k++) if (C[i + k] !== F[k]) { ok = false; break; } if (ok) hits.push(i); }
+  return hits.length === 1 ? { line: hits[0] + 1, count: 1, len: F.length } : { line: 0, count: hits.length, len: F.length };
+}
+function applyFix(code, bug) { // the code with this one bug fixed, or null when its lines are no longer there as shipped
+  const loc = locate(code, bug);
+  if (!loc.line) return null;
+  const C = String(code).split("\n");
+  C.splice(loc.line - 1, loc.len, ...(bug.replace === "" ? [] : String(bug.replace).split("\n")));
+  return C.join("\n");
+}
+function lineMap(a, b) { // for each line of a: its 0-based position in b when the line survives the edits (longest common subsequence), else -1
+  const A = a.split("\n").map(rstrip), B = b.split("\n").map(rstrip), n = A.length, m = B.length, map = new Array(n).fill(-1);
+  let s = 0; while (s < n && s < m && A[s] === B[s]) { map[s] = s; s++; }
+  let e = 0; while (e < n - s && e < m - s && A[n - 1 - e] === B[m - 1 - e]) { map[n - 1 - e] = m - 1 - e; e++; }
+  const N = n - s - e, M = m - s - e;
+  if (N > 0 && M > 0) {
+    const W = M + 1, T = new Uint16Array((N + 1) * W);
+    for (let i = N - 1; i >= 0; i--) for (let j = M - 1; j >= 0; j--) T[i * W + j] = A[s + i] === B[s + j] ? T[(i + 1) * W + j + 1] + 1 : Math.max(T[(i + 1) * W + j], T[i * W + j + 1]);
+    let i = 0, j = 0;
+    while (i < N && j < M) {
+      if (A[s + i] === B[s + j]) { map[s + i] = s + j; i++; j++; }
+      else if (T[(i + 1) * W + j] >= T[i * W + j + 1]) i++;
+      else j++;
+    }
+  }
+  return { map, lines: m };
+}
+function enclosing(code, line) { // the function (and class) a line belongs to, such as "Geocoder.geocode()", or "" at module level
+  const L = code.split("\n"), indent = (s) => /^\s*/.exec(s)[0].length, names = [];
+  const own = /^\s*(?:async\s+)?(def|class)\s+(\w+)/.exec(L[line - 1] || "");
+  let ind = indent(L[line - 1] || "");
+  if (own) names.push(own);
+  for (let j = line - 2; j >= 0 && ind > 0; j--) {
+    if (!L[j].trim() || indent(L[j]) >= ind) continue;
+    ind = indent(L[j]);
+    const m = /^\s*(?:async\s+)?(def|class)\s+(\w+)/.exec(L[j]);
+    if (m) names.push(m);
+  }
+  if (!names.length) return "";
+  const fn = names.find((m) => m[1] === "def"), cls = names.find((m) => m[1] === "class");
+  return fn ? (cls && names.indexOf(cls) > names.indexOf(fn) ? cls[2] + "." : "") + fn[2] + "()" : "class " + cls[2];
+}
+const prepped = new Map();
+function prep(rec) { // a drill with each bug's type, first line and length worked out
+  let d = prepped.get(rec.id);
+  if (!d) {
+    d = Object.assign({}, rec, { bugs: rec.bugs.map((b) => { const loc = locate(rec.code, b); return Object.assign({}, b, { type: TYPES[b.type] ? b.type : rec.topic, line: loc.line, len: loc.len }); }) });
+    prepped.set(rec.id, d);
+  }
+  return d;
+}
+
+/* ------------------------------------------------------------------ state: everything is kept in this browser's localStorage */
+function freshStats() {
+  const byType = {};
+  for (const k in TYPES) byType[k] = { first_try: 0, after_nudge: 0, missed: 0 };
+  return { bugs: { first_try: 0, after_nudge: 0, missed: 0 }, byType, habits: { rambling: 0, hedging: 0, skipped_runtime: 0 }, fixes: 0 };
+}
+const S = { v: 1, prefs: { topic: "mixed", level: "drill", showTask: true, showScore: true, outH: 0 }, stats: freshStats(), done: {}, seen: [], cur: null };
+const D = () => prep(BY_ID.get(S.cur.id));
+let saveTimer = 0, pyBusy = false;
+function flush() { clearTimeout(saveTimer); try { localStorage.setItem(STORE_KEY, JSON.stringify(S)); } catch (e) { /* storage may be unavailable: progress then lasts until the page is closed */ } }
+function save() { clearTimeout(saveTimer); saveTimer = setTimeout(flush, 300); }
+function cleanLog(log, bugs) { // saved log entries, rebuilt field by field
+  const text = (v) => (typeof v === "string" ? v.slice(0, 4000) : ""), mine = (m) => (m && typeof m === "object" ? { line: +m.line || 0, run: text(m.run), fix: text(m.fix) } : null), out = [];
+  log.forEach((e) => {
+    if (!e || typeof e !== "object") return;
+    if (e.k === "note" || e.k === "nudge") out.push({ k: e.k, t: text(e.t) });
+    else if (e.k === "try" && mine(e.mine)) out.push({ k: "try", mine: mine(e.mine), verdict: text(e.verdict), t: text(e.t) });
+    else if (e.k === "answer" && Number.isInteger(e.bug) && e.bug >= 0 && e.bug < bugs && RESULT_TEXT[e.result]) out.push({ k: "answer", bug: e.bug, result: e.result, mine: mine(e.mine), flags: (Array.isArray(e.flags) ? e.flags : []).filter((f) => f && HABITS[f.key]).map((f) => ({ key: f.key, text: text(f.text) })), self: ["yes", "no", "auto"].includes(e.self) ? e.self : "" });
+    else if (e.k === "done") out.push({ k: "done" });
+  });
+  return out;
+}
+function adopt(p) { // take over saved progress, ignoring anything that does not look right
+  if (!p || typeof p !== "object" || p.v !== 1) return;
+  const pr = p.prefs || {}, st = p.stats || {}, three = (o) => ({ first_try: +(o && o.first_try) || 0, after_nudge: +(o && o.after_nudge) || 0, missed: +(o && o.missed) || 0 });
+  if (pr.topic === "mixed" || pr.topic === MOCK || TYPES[pr.topic]) S.prefs.topic = pr.topic;
+  if (LEVELS[pr.level]) S.prefs.level = pr.level;
+  if (typeof pr.showTask === "boolean") S.prefs.showTask = pr.showTask;
+  if (typeof pr.showScore === "boolean") S.prefs.showScore = pr.showScore;
+  if (Number.isFinite(pr.outH)) S.prefs.outH = Math.max(0, Math.round(pr.outH));
+  S.stats.bugs = three(st.bugs);
+  for (const k in TYPES) S.stats.byType[k] = three(st.byType && st.byType[k]);
+  for (const k in HABITS) S.stats.habits[k] = +(st.habits && st.habits[k]) || 0;
+  S.stats.fixes = +st.fixes || 0;
+  for (const id in p.done || {}) { const r = p.done[id]; if (BY_ID.has(id) && r && Array.isArray(r.results)) S.done[id] = { results: r.results.filter((x) => RESULT_TEXT[x]), secs: +r.secs || 0, at: +r.at || 0 }; }
+  if (Array.isArray(p.seen)) S.seen = p.seen.filter((id) => BY_ID.has(id)).slice(-400);
+  const c = p.cur;
+  if (c && BY_ID.has(c.id) && typeof c.code === "string" && Array.isArray(c.bugs) && c.bugs.length === BY_ID.get(c.id).bugs.length && Array.isArray(c.log)) {
+    S.cur = { id: c.id, code: c.code, bugs: c.bugs.map((b) => ({ state: RESULT_TEXT[b && b.state] ? b.state : "open", nudged: !!(b && b.nudged) })),
+      pending: Number.isInteger(c.pending) && c.pending >= 0 && c.pending < c.bugs.length ? c.pending : -1, log: cleanLog(c.log, c.bugs.length),
+      secs: +c.secs || 0, fixed: !!c.fixed, recorded: !!c.recorded, showCount: !!c.showCount, lastRun: c.lastRun || null, lastCheck: c.lastCheck || null,
+      evals: Array.isArray(c.evals) ? c.evals : [], lastAction: c.lastAction || null, tab: c.tab === "out" ? "out" : "help" };
+    if (S.cur.pending >= 0 && S.cur.bugs[S.cur.pending].state !== "open") S.cur.pending = -1;
+  }
+}
+
+/* ------------------------------------------------------------------ editor: CodeMirror when it loaded, a plain textarea otherwise */
+const Editor = (() => {
+  const ta = $("code");
+  let cm = null, marked = [], markTimer = 0;
+  const subs = [];
+  const fire = () => subs.forEach((f) => f());
+  function init(onRun) {
+    if (window.CodeMirror) {
+      cm = window.CodeMirror.fromTextArea(ta, {
+        mode: "python", theme: "drill", lineNumbers: true, indentUnit: 4, tabSize: 4, indentWithTabs: false,
+        styleActiveLine: true, matchBrackets: true, lineWrapping: false,
+        extraKeys: { Tab: (c) => (c.somethingSelected() ? c.indentSelection("add") : c.execCommand("insertSoftTab")), "Shift-Tab": "indentLess",
+          "Ctrl-Enter": onRun, "Cmd-Enter": onRun, Esc: (c) => c.getInputField().blur() },
+      });
+      cm.on("change", fire);
+      if (window.ResizeObserver) new ResizeObserver(() => requestAnimationFrame(() => cm.refresh())).observe($("edwrap"));
+    } else {
+      ta.addEventListener("input", fire);
+      ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); onRun(); } });
+    }
+  }
+  function unmark() { clearTimeout(markTimer); if (cm) marked.forEach((h) => cm.removeLineClass(h, "background", "hitline")); marked = []; }
+  return {
+    init,
+    get: () => (cm ? cm.getValue() : ta.value),
+    set(v) { unmark(); if (cm) { cm.setValue(v); cm.clearHistory(); cm.scrollTo(0, 0); } else { ta.value = v; fire(); } },
+    patch(v) { unmark(); if (cm) { const at = cm.getScrollInfo(); cm.setValue(v); cm.scrollTo(at.left, at.top); } else { ta.value = v; fire(); } }, // a change the user can undo, without losing their place
+    onChange: (f) => subs.push(f),
+    cursorLine: () => (cm ? cm.getCursor().line + 1 : ta.value.slice(0, ta.selectionStart).split("\n").length),
+    show(lo, hi) { // bring lines lo..hi into view and tint them for a few seconds
+      unmark();
+      if (!cm) return;
+      const last = cm.lineCount();
+      for (let i = Math.max(1, lo); i <= Math.min(hi, last); i++) marked.push(cm.addLineClass(i - 1, "background", "hitline"));
+      cm.scrollIntoView({ from: { line: Math.max(0, lo - 4), ch: 0 }, to: { line: Math.min(last - 1, hi + 2), ch: 0 } });
+      markTimer = setTimeout(unmark, 6000);
+    },
+  };
+})();
+
+/* ------------------------------------------------------------------ Python engine: Pyodide in a Web Worker, main thread as fallback
+   The runtime comes from a py/ folder beside this page when there is one, otherwise from the jsDelivr CDN. A py/ folder may hold an
+   ordinary Pyodide release, or (for hosts that cannot serve .zip files) the standard library as python_stdlib.json: a list of
+   [path, source] pairs that is zipped again here. The third-party libraries come from py-libs.js in the same [path, source] form. */
+const PY_TRIES = [{ own: true, worker: true }, { own: false, worker: true }, { own: false, worker: false }, { own: true, worker: false }];
+const PY_BOOT_MS = 90000;
+function zipStore(files) { // [[name, text], ...] -> an uncompressed zip
+  const enc = new TextEncoder(), table = new Uint32Array(256), parts = [], central = [];
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; table[n] = c >>> 0; }
+  let offset = 0;
+  for (const [name, text] of files) {
+    const nameB = enc.encode(name), data = enc.encode(text);
+    let crc = 0xFFFFFFFF;
+    for (let i = 0; i < data.length; i++) crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >>> 8);
+    crc = (crc ^ 0xFFFFFFFF) >>> 0;
+    const loc = new DataView(new ArrayBuffer(30)), cen = new DataView(new ArrayBuffer(46));
+    loc.setUint32(0, 0x04034b50, true); loc.setUint16(4, 20, true); loc.setUint16(6, 0x0800, true); loc.setUint16(12, 0x21, true);
+    loc.setUint32(14, crc, true); loc.setUint32(18, data.length, true); loc.setUint32(22, data.length, true); loc.setUint16(26, nameB.length, true);
+    cen.setUint32(0, 0x02014b50, true); cen.setUint16(4, 20, true); cen.setUint16(6, 20, true); cen.setUint16(8, 0x0800, true); cen.setUint16(14, 0x21, true);
+    cen.setUint32(16, crc, true); cen.setUint32(20, data.length, true); cen.setUint32(24, data.length, true); cen.setUint16(28, nameB.length, true); cen.setUint32(42, offset, true);
+    parts.push(new Uint8Array(loc.buffer), nameB, data);
+    central.push(new Uint8Array(cen.buffer), nameB);
+    offset += 30 + nameB.length + data.length;
+  }
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+  end.setUint32(12, central.reduce((n, b) => n + b.length, 0), true); end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, new Uint8Array(end.buffer)], { type: "application/zip" });
+}
+async function bootPy(loadPyodide, base, own, harness, libs) { // libs: a promise of [[path, source], ...]
+  let py = null;
+  if (own) {
+    const res = await fetch(base + "python_stdlib.json").catch(() => null);
+    if (res && res.ok) {
+      const stdLibURL = URL.createObjectURL(zipStore(await res.json()));
+      py = await loadPyodide({ indexURL: base, stdLibURL, lockFileURL: base + "pyodide-lock.json" });
+      URL.revokeObjectURL(stdLibURL);
+    }
+  }
+  if (!py) py = await loadPyodide({ indexURL: base });
+  const files = (await libs) || [];
+  if (files.length) {
+    const site = py.runPython("import site\nsite.getsitepackages()[0]");
+    for (const [name, text] of files) {
+      const path = site + "/" + name;
+      py.FS.mkdirTree(path.slice(0, path.lastIndexOf("/")));
+      py.FS.writeFile(path, text);
+    }
+    py.runPython("import importlib\nimportlib.invalidate_caches()");
+  }
+  py.globals.set("_HSRC", harness);
+  py.runPython("_H = {'__name__': '__main__'}\nexec(compile(_HSRC, '_drill_harness.py', 'exec'), _H)");
+  const fn = py.globals.get("_H").get("job");
+  return (payload, beat) => fn(payload, beat);
+}
+const libsReady = new Promise((resolve) => { // py-libs.js is large, so it loads after the page is up
+  const s = document.createElement("script");
+  s.src = "py-libs.js";
+  s.onload = () => resolve(Array.isArray(window.PY_LIBS) ? window.PY_LIBS : []);
+  s.onerror = () => resolve([]);
+  document.head.append(s);
+});
+const Py = (() => {
+  const KILL_MS = 9000;
+  let st = { phase: "idle", error: "" };
+  let worker = null, mainFn = null, at = 0, lastErr = "", waiters = [], cur = null, seq = 0, busy = false, bootTimer = 0;
+  let listener = () => {};
+  function set(phase, error) {
+    st = { phase, error: error || "" };
+    listener(st);
+    if (phase !== "loading") waiters.splice(0).forEach((f) => f());
+  }
+  const settled = () => (st.phase === "ready" || st.phase === "failed" ? Promise.resolve() : new Promise((r) => waiters.push(r)));
+  function workerSource(t) {
+    return [
+      "const BASE = " + JSON.stringify(t.own ? PY_OWN : PY_CDN) + ", OWN = " + JSON.stringify(!!t.own) + ", HARNESS = " + JSON.stringify(HARNESS_PY) + ";",
+      zipStore.toString(),
+      bootPy.toString(),
+      "let jobFn = null, boot = null, giveLibs = null;",
+      "const libs = new Promise((r) => { giveLibs = r; });",
+      "onmessage = async (ev) => {",
+      "  const m = ev.data;",
+      "  if (m.type === 'libs') return giveLibs(m.libs);",
+      "  if (m.type === 'boot') {",
+      "    boot = (async () => { importScripts(BASE + 'pyodide.js'); jobFn = await bootPy(self.loadPyodide, BASE, OWN, HARNESS, libs); })();",
+      "    return boot.then(() => postMessage({ type: 'ready' }), (e) => postMessage({ type: 'boot_error', message: String((e && e.message) || e) }));",
+      "  }",
+      "  const id = m.id;",
+      "  try { await boot; const out = jobFn(JSON.stringify(m.job), () => postMessage({ type: 'beat', id })); postMessage({ type: 'result', id, result: JSON.parse(out) }); }",
+      "  catch (e) { postMessage({ type: 'error', id, message: String((e && e.message) || e) }); }",
+      "};",
+    ].join("\n");
+  }
+  function killWorker() { if (worker) { try { worker.terminate(); } catch (e) { /* already gone */ } worker = null; } }
+  function settle(ok, value) {
+    if (!cur) return;
+    const c = cur; cur = null; busy = false; clearTimeout(c.timer);
+    if (ok) c.resolve(value); else c.reject(value);
+  }
+  function arm() {
+    if (!cur) return;
+    clearTimeout(cur.timer);
+    cur.timer = setTimeout(() => { killWorker(); settle(false, { code: "timeout", message: "Python stopped responding" }); start(); }, KILL_MS);
+  }
+  function next(message) { // this way of loading Python failed: try the next one
+    clearTimeout(bootTimer);
+    killWorker();
+    lastErr = message || lastErr || "unknown error";
+    at += 1;
+    if (at < PY_TRIES.length) return begin();
+    settle(false, { code: "unavailable", message: lastErr });
+    set("failed", lastErr);
+  }
+  function begin() {
+    const t = PY_TRIES[at], mine = at, base = t.own ? PY_OWN : PY_CDN;
+    clearTimeout(bootTimer);
+    bootTimer = setTimeout(() => { if (st.phase === "loading" && at === mine) next("Python took too long to start"); }, PY_BOOT_MS);
+    if (!t.worker) {
+      const load = new Promise((res, rej) => {
+        const s = document.createElement("script");
+        s.src = base + "pyodide.js"; s.onload = () => res(); s.onerror = () => rej(new Error("could not load the Python runtime's files"));
+        document.head.append(s);
+      });
+      load.then(() => bootPy(window.loadPyodide, base, t.own, HARNESS_PY, libsReady)).then((fn) => { if (at !== mine) return; clearTimeout(bootTimer); mainFn = fn; set("ready"); }, (e) => { if (at === mine) next(String((e && e.message) || e)); });
+      return;
+    }
+    let w;
+    try { w = worker = new Worker(URL.createObjectURL(new Blob([workerSource(t)], { type: "text/javascript" }))); }
+    catch (e) { return next(String((e && e.message) || e)); }
+    w.onmessage = (ev) => {
+      const m = ev.data || {};
+      if (w !== worker) return;
+      if (m.type === "ready") { clearTimeout(bootTimer); set("ready"); }
+      else if (m.type === "boot_error") next(m.message);
+      else if (cur && m.id === cur.id) {
+        if (m.type === "beat") arm();
+        else if (m.type === "result") settle(true, m.result);
+        else if (m.type === "error") settle(false, { code: "crash", message: m.message });
+      }
+    };
+    w.onerror = (e) => {
+      if (e && e.preventDefault) e.preventDefault();
+      if (w !== worker) return;
+      const msg = (e && e.message) || "the Python worker failed";
+      if (st.phase === "loading") next(msg);
+      else { killWorker(); settle(false, { code: "crash", message: msg }); start(); }
+    };
+    w.postMessage({ type: "boot" });
+    libsReady.then((libs) => { if (w === worker) w.postMessage({ type: "libs", libs }); });
+  }
+  function start() {
+    if (at >= PY_TRIES.length) at = 0;
+    set("loading");
+    begin();
+  }
+  async function run(job) {
+    if (busy) throw { code: "busy", message: "Python is busy" };
+    busy = true;
+    try {
+      if (st.phase === "idle") start();
+      await settled();
+      if (st.phase !== "ready") throw { code: "unavailable", message: st.error || "Python did not load" };
+    } catch (e) { busy = false; throw e; }
+    if (!PY_TRIES[at].worker) {
+      await new Promise((r) => setTimeout(r, 30));
+      try { return JSON.parse(mainFn(JSON.stringify(job), undefined)); }
+      catch (e) { throw { code: "crash", message: String((e && e.message) || e) }; }
+      finally { busy = false; }
+    }
+    return new Promise((resolve, reject) => {
+      cur = { id: ++seq, resolve, reject, timer: 0 };
+      arm();
+      worker.postMessage({ id: cur.id, job });
+    });
+  }
+  return { start, run, retry() { if (st.phase === "failed") start(); }, onChange(f) { listener = f; f(st); }, state: () => st, source: () => (PY_TRIES[at] ? (PY_TRIES[at].own ? "own" : "cdn") + (PY_TRIES[at].worker ? "" : ", main thread") : "") };
+})();
+function pyFault(e) {
+  const c = e && e.code;
+  if (c === "timeout") return "Python stopped responding for 9 seconds and was restarted. The code was stuck somewhere the 2.5 second timeout could not interrupt.";
+  if (c === "unavailable") return "Python did not load, so nothing ran. The runtime is fetched from cdn.jsdelivr.net the first time, which needs an internet connection. " + ((e && e.message) || "");
+  if (c === "busy") return "Python is still busy with the last job. Try again in a moment.";
+  return "Python crashed: " + ((e && e.message) || "unknown error");
+}
+
+/* ------------------------------------------------------------------ choosing drills */
+const poolFor = (topic, level) => DRILLS.filter((d) => d.level === level && (topic === "mixed" || d.topic === topic));
+function newCur(d) {
+  return { id: d.id, code: d.code, bugs: d.bugs.map(() => ({ state: "open", nudged: false })), pending: -1, log: [], secs: 0, fixed: false, recorded: false,
+    showCount: d.level === "drill", lastRun: null, lastCheck: null, evals: [], lastAction: null, tab: "help" };
+}
+function openDrill(rec, extra) {
+  const d = prep(rec);
+  S.cur = newCur(d);
+  S.seen = S.seen.filter((id) => id !== d.id).concat(d.id).slice(-400);
+  const again = S.done[d.id] ? " You have finished this one before; this is a fresh go." : "";
+  S.cur.log.push({ k: "note", t: (d.level === "drill" ? "One planted bug. Answer in three parts: the line, what happens at runtime, the fix." : "Several planted bugs. Give one answer per bug, each in three parts: the line, what happens at runtime, the fix.")
+    + " A wrong line gets one nudge, then the answer." + again + (extra ? " " + extra : "") });
+  Editor.set(S.cur.code);
+  ["ansLine", "ansRun", "ansFix"].forEach((id) => { $(id).value = ""; });
+  $("ansErr").textContent = "";
+  renderAll(); flush();
+}
+function nextDrill() {
+  const pool = poolFor(S.prefs.topic, S.prefs.level), curId = S.cur ? S.cur.id : "";
+  if (!pool.length) return;
+  let cand = pool.filter((d) => !S.done[d.id] && !S.seen.includes(d.id) && d.id !== curId), note = "";
+  if (!cand.length) cand = pool.filter((d) => !S.done[d.id] && d.id !== curId);
+  if (!cand.length) {
+    cand = pool.filter((d) => d.id !== curId);
+    note = "You have finished every drill for this choice, so they are coming round again.";
+    if (!cand.length) { cand = pool; note = "This is the only drill for this choice."; }
+  }
+  let rec = cand[0];
+  if (S.prefs.topic === "mixed") { // lean towards the bug types missed most
+    const weight = {}, topics = [];
+    cand.forEach((d) => { if (!(d.topic in weight)) { const t = S.stats.byType[d.topic]; weight[d.topic] = 1 + (t ? 2 * t.missed + t.after_nudge : 0); topics.push(d.topic); } });
+    let r = Math.random() * topics.reduce((n, t) => n + weight[t], 0), pickT = topics[topics.length - 1];
+    for (const t of topics) { r -= weight[t]; if (r < 0) { pickT = t; break; } }
+    rec = cand.find((d) => d.topic === pickT) || rec;
+  }
+  openDrill(rec, note);
+}
+
+/* ------------------------------------------------------------------ answers: check the line against the key, nudge once, then show the answer */
+const openBugs = () => S.cur.bugs.map((b, i) => (b.state === "open" ? i : -1)).filter((i) => i >= 0);
+const allResolved = () => S.cur.bugs.every((b) => b.state !== "open");
+function bugSpans() { // where each bug's lines are in the editor right now, 1-based and inclusive, whatever has been added or removed around them
+  const d = D(), { map, lines } = lineMap(d.code, Editor.get());
+  return d.bugs.map((b) => {
+    const a = b.line - 1, z = a + b.len - 1;
+    let kept = true;
+    for (let i = a; i <= z; i++) if (map[i] < 0) kept = false;
+    if (kept) return { lo: map[a] + 1, hi: map[z] + 1 };
+    let before = -1, after = lines;
+    for (let i = a - 1; i >= 0; i--) if (map[i] >= 0) { before = map[i]; break; }
+    for (let i = z + 1; i < map.length; i++) if (map[i] >= 0) { after = map[i]; break; }
+    const lo = Math.min(before + 1, lines - 1), hi = Math.max(lo, after - 1);
+    return { lo: lo + 1, hi: hi + 1 };
+  });
+}
+function delivery(run, fix, bug) { // a few plain rules about how the answer was put; nothing here understands the answer
+  const flags = [], text = (run + " " + fix).toLowerCase(), named = (bug.runtime.match(/\b[A-Z][A-Za-z]*(?:Error|Exception|Timeout)\b/) || [])[0];
+  const silent = /\bno exception\b/i.test(bug.runtime), raises = !!named && !silent;
+  if (words(run) < 4) flags.push({ key: "skipped_runtime", text: "No runtime effect given. Say what goes wrong when the code runs: the value, the exception or the loop." });
+  else if (raises && !/error|exception|rais|crash|traceback|throw|blow|loop|forever|never (ends|stops|finishes|terminates)|hangs?\b|infinite/i.test(run)) flags.push({ key: "skipped_runtime", text: "The key ends in " + named + ". Your runtime part does not say that it raises." });
+  else if (silent && /\b(rais\w*|exception|crash\w*|traceback|throws?)\b/i.test(run) && !/\b(no|not|without|never|doesn'?t|does not|won'?t|isn'?t|silent\w*)\b[^.]{0,40}(rais|exception|crash|error|throw)/i.test(run)) flags.push({ key: "skipped_runtime", text: "The key says nothing is raised here: the result is silently wrong. Your runtime part speaks of an error." });
+  const hedges = HEDGES.filter((h) => new RegExp("\\b" + h + "\\b").test(text));
+  if (hedges.length >= 2) flags.push({ key: "hedging", text: "Hedging: " + hedges.map((h) => "“" + h + "”").join(", ") + ". State it as a fact, then prove it by running the code." });
+  const n = words(run) + words(fix);
+  if (n > 80) flags.push({ key: "rambling", text: n + " words. Aim for two or three sentences: the line, the effect, the change." });
+  return flags;
+}
+function nudgeFor(k) {
+  const d = D(), b = d.bugs[k], where = enclosing(d.code, b.line), silent = /\bno exception\b/i.test(b.runtime);
+  const named = /\b[A-Z][A-Za-z]*(?:Error|Exception|Timeout)\b/.test(b.runtime);
+  return "Nudge: there is a “" + TYPES[b.type] + "” bug " + (where ? "inside " + where : "at module level, outside any function") + ". "
+    + (silent ? "It raises nothing: the result is quietly wrong." : named ? "Running it ends in an exception." : "Run it and compare the output with what the task promises.") + " One more try, then the answer.";
+}
+function resolveBug(k, result, mine) {
+  const c = S.cur, d = D(), b = d.bugs[k];
+  c.bugs[k].state = result;
+  if (c.pending === k) c.pending = -1;
+  S.stats.bugs[result] += 1; S.stats.byType[b.type][result] += 1;
+  const flags = result !== "missed" && mine ? delivery(mine.run, mine.fix, b) : [];
+  flags.forEach((f) => { S.stats.habits[f.key] += 1; });
+  c.log.push({ k: "answer", bug: k, result, mine: mine || null, flags, self: flags.some((f) => f.key === "skipped_runtime") ? "auto" : "" });
+  if (allResolved()) c.log.push({ k: "done" });
+  finishIfDone();
+  const span = bugSpans()[k];
+  Editor.show(span.lo, span.hi);
+}
+function finishIfDone() {
+  const c = S.cur;
+  if (c.recorded || !c.fixed || !allResolved()) return;
+  c.recorded = true;
+  S.done[c.id] = { results: c.bugs.map((b) => b.state), secs: c.secs, at: Date.now() };
+}
+function submitAnswer() {
+  const c = S.cur, err = $("ansErr");
+  err.textContent = "";
+  if (allResolved()) return;
+  const line = parseInt($("ansLine").value, 10), run = $("ansRun").value.trim(), fix = $("ansFix").value.trim(), total = Editor.get().split("\n").length;
+  if (!Number.isFinite(line) || line < 1) { err.textContent = "Give a line number first."; $("ansLine").focus(); return; }
+  if (line > total) { err.textContent = "The file has " + total + " lines."; $("ansLine").focus(); return; }
+  const spans = bugSpans(), open = openBugs(), mine = { line, run, fix };
+  const dist = (k) => (line < spans[k].lo ? spans[k].lo - line : line > spans[k].hi ? line - spans[k].hi : 0);
+  const near = open.slice().sort((x, y) => dist(x) - dist(y))[0], had = (n) => c.bugs.some((b, k) => b.state !== "open" && dist(k) === n);
+  let hit = open.find((k) => dist(k) === 0); // on an open bug's own lines
+  if (hit === undefined && !had(0)) hit = open.find((k) => dist(k) === 1); // or right next to them, unless that line belongs to a bug already found
+  if (hit !== undefined) {
+    c.log.push({ k: "try", mine, verdict: "hit", t: (dist(hit) ? "Close enough: the key puts it next to line " + line + "." : "Line " + line + " is right.") + " Here is the key. Compare your runtime effect and your fix with it." });
+    resolveBug(hit, c.bugs[hit].nudged ? "after_nudge" : "first_try", mine);
+    ["ansLine", "ansRun", "ansFix"].forEach((id) => { $(id).value = ""; });
+  } else if (had(0) || had(1)) {
+    c.log.push({ k: "try", mine, verdict: "dup", t: "You already have the bug at line " + line + ". There is more to find." });
+  } else if (c.pending >= 0) { // the one retry is used up
+    c.log.push({ k: "try", mine, verdict: "miss", t: "Line " + line + " is not it either. Here is the answer." });
+    resolveBug(c.pending, "missed", null);
+  } else {
+    c.pending = near; c.bugs[near].nudged = true;
+    c.log.push({ k: "try", mine, verdict: "miss", t: "No planted bug on line " + line + "." }, { k: "nudge", t: nudgeFor(near) });
+  }
+  announce(); renderAnswer(true); renderDrill(); renderStats(); renderPicker(); save();
+}
+function announce() { // read out the newest feedback
+  const last = S.cur.log.filter((e) => e.t).pop(), ans = S.cur.log[S.cur.log.length - 1];
+  $("say").textContent = (last ? last.t : "") + (ans && ans.k === "done" ? " All bugs resolved." : "");
+}
+function stuck() { // no idea where to look: the first press gives the nudge, the second the answer
+  const c = S.cur;
+  if (allResolved()) return;
+  if (c.pending >= 0) { c.log.push({ k: "note", t: "Answer shown." }); resolveBug(c.pending, "missed", null); }
+  else { const k = openBugs()[0]; c.pending = k; c.bugs[k].nudged = true; c.log.push({ k: "nudge", t: nudgeFor(k) }); }
+  announce(); renderAnswer(true); renderDrill(); renderStats(); renderPicker(); save();
+}
+
+/* ------------------------------------------------------------------ rendering */
+function renderPicker() {
+  const sel = $("topic"), lev = $("level");
+  if (!poolFor(S.prefs.topic, S.prefs.level).length) { // keep the choice to something the bank can serve
+    const size = SIZES.find((l) => poolFor(S.prefs.topic, l).length);
+    if (size) S.prefs.level = size; else S.prefs.topic = "mixed";
+  }
+  const opt = (v, t, off) => { const o = document.createElement("option"); o.value = v; o.textContent = t + (off ? " (none at this size)" : ""); o.disabled = !!off; return o; };
+  sel.textContent = "";
+  sel.append(opt("mixed", "Mixed, leaning to weak spots"));
+  if (DRILLS.some((d) => d.topic === MOCK)) sel.append(opt(MOCK, "Mock interview: mixed long file")); // choosing it moves the size to Long
+  TOPIC_GROUPS.forEach(([name, keys]) => {
+    const g = document.createElement("optgroup");
+    g.label = name;
+    keys.forEach((k) => g.append(opt(k, TYPES[k], !poolFor(k, S.prefs.level).length)));
+    sel.append(g);
+  });
+  sel.value = S.prefs.topic;
+  lev.querySelectorAll("option").forEach((o) => { const off = !poolFor(S.prefs.topic, o.value).length; o.disabled = off; o.textContent = LEVEL_TEXT[o.value] + (off ? " (none for this topic)" : ""); });
+  lev.value = S.prefs.level;
+  const pool = poolFor(S.prefs.topic, S.prefs.level), done = pool.filter((d) => S.done[d.id]).length;
+  $("poolNote").textContent = done + " of " + pool.length + " finished";
+  $("poolNote").title = "Drills for this topic and size that you have finished: every bug resolved and the hidden test passing.";
+}
+function applyView() { // what the user chose to show, and how tall the console is
+  $("taskLine").hidden = !S.prefs.showTask; $("session").hidden = !S.prefs.showScore;
+  $("toggleTask").textContent = S.prefs.showTask ? "Hide task line" : "Show task line";
+  $("toggleScore").textContent = S.prefs.showScore ? "Hide score bar" : "Show score bar";
+  $("toggleTask").setAttribute("aria-pressed", String(!S.prefs.showTask)); $("toggleScore").setAttribute("aria-pressed", String(!S.prefs.showScore));
+  $("left").style.gridTemplateRows = S.prefs.outH ? "auto minmax(120px, 1fr) 12px " + S.prefs.outH + "px" : "";
+}
+function renderDrill() {
+  const d = D(), c = S.cur, chip = $("doneChip"), resolved = c.bugs.filter((b) => b.state !== "open").length;
+  $("taskText").textContent = d.task;
+  $("drillLabel").textContent = topicName(d.topic) + " · " + LEVELS[d.level].label.toLowerCase() + ": " + d.title;
+  $("drillFacts").textContent = d.code.split("\n").length + " lines, " + (c.showCount || allResolved() ? plural(d.bugs.length, "bug") : LEVELS[d.level].said);
+  chip.hidden = !(c.fixed || S.done[d.id]);
+  chip.textContent = c.fixed ? "✓ Hidden test passes" : "✓ Finished before";
+  const known = c.showCount || allResolved();
+  $("bugNote").textContent = allResolved() ? "all " + plural(d.bugs.length, "bug") + " resolved" : known ? resolved + " of " + d.bugs.length + " resolved" : resolved + " resolved so far";
+  $("howMany").hidden = known;
+  $("expr").placeholder = "Try a call against your code" + (d.tryThis ? ", e.g. " + d.tryThis : "");
+}
+function renderStats() {
+  const st = S.stats, found = st.bugs.first_try + st.bugs.after_nudge, total = found + st.bugs.missed;
+  $("scFound").textContent = found + " / " + total;
+  $("scFirst").textContent = st.bugs.first_try; $("scNudge").textContent = st.bugs.after_nudge; $("scMissed").textContent = st.bugs.missed; $("scFix").textContent = st.fixes;
+  $("scDone").textContent = Object.keys(S.done).length + " / " + DRILLS.length;
+  const weak = $("weakList"); weak.textContent = "";
+  const missed = Object.keys(st.byType).filter((k) => st.byType[k].missed).sort((a, b) => st.byType[b].missed - st.byType[a].missed);
+  if (!missed.length) weak.append(el("span", "tag", "none yet"));
+  missed.forEach((k) => weak.append(el("span", "tag miss", TYPES[k] + " ×" + st.byType[k].missed)));
+  const hab = $("habitList"); hab.textContent = "";
+  const hs = Object.keys(HABITS).filter((k) => st.habits[k]);
+  if (!hs.length) hab.append(el("span", "tag", "nothing flagged"));
+  hs.forEach((k) => hab.append(el("span", "tag", HABITS[k] + " ×" + st.habits[k])));
+}
+function renderHelp() {
+  const box = $("help"), d = D();
+  box.textContent = "";
+  box.append(el("pre", "", d.helpers || "This drill did not document its helpers. Type dir() in the console line to list every name you can use."));
+  box.append(el("p", "say dim", LIBS_NOTE), el("p", "say dim", CONSOLE_NOTE));
+}
+function setTab(tab) {
+  S.cur.tab = tab === "out" ? "out" : "help";
+  const out = S.cur.tab === "out";
+  $("out").hidden = !out; $("help").hidden = out;
+  $("tabOut").className = "tab" + (out ? " on" : ""); $("tabHelp").className = "tab" + (out ? "" : " on");
+  $("tabOut").setAttribute("aria-selected", String(out)); $("tabHelp").setAttribute("aria-selected", String(!out));
+}
+function wrapUp(d) { // the real round ends with "what does it do, and how would you make it better?"
+  const det = el("details", "spoil wrap"), list = el("ul");
+  det.append(el("summary", "", "Wrap-up, as in the interview: say what this file does, then name two things you would improve. Open for notes to compare."));
+  det.append(el("p", "", "What it does: " + d.purpose), el("p", "", "Ways to make it better:"));
+  (d.better || []).forEach((b) => list.append(el("li", "", b)));
+  det.append(list);
+  return det;
+}
+function renderOutput() {
+  const box = $("out"), sum = $("outSum"), c = S.cur, code = c.code;
+  box.textContent = "";
+  if (c.lastAction === "run" && c.lastRun) {
+    const r = c.lastRun, stale = r.code !== code ? " Code edited since." : "";
+    if (r.fault) { sum.textContent = "Run did not finish."; box.append(el("p", "say tb", r.fault)); return; }
+    if (r.phase === "setup") { sum.textContent = "Run: the drill's setup failed."; box.append(el("p", "say", "This drill's setup cell raised an error. That is a problem with the drill, not with your code."), el("pre", "tb", r.error)); return; }
+    sum.textContent = (r.timeout ? "Run: stopped, the code never finished." : r.error ? "Run: stopped with an error" + (r.line ? " on line " + r.line + "." : ".") : "Run: finished in " + r.ms + " ms.") + stale;
+    if (r.stdout) box.append(el("pre", "", r.stdout));
+    if (r.truncated) box.append(el("pre", "dim", "[output cut at 20,000 characters]"));
+    if (r.error) box.append(el("pre", "tb", r.error));
+    if (!r.stdout && !r.error) box.append(el("pre", "dim", "(no output)"));
+  } else if (c.lastAction === "check" && c.lastCheck) {
+    const k = c.lastCheck, stale = k.code !== code ? " Code edited since." : "";
+    if (k.fault) { sum.textContent = "Check did not finish."; box.append(el("p", "say tb", k.fault)); return; }
+    if (k.load_error) {
+      const mine = k.load_error.phase === "code";
+      sum.textContent = "Check: could not run." + stale;
+      box.append(el("div", "verdict fail", "✗ " + (mine ? "Your code raised an error while loading, so the hidden test could not run." : "This drill's " + (k.load_error.phase === "tests" ? "hidden test" : "setup cell") + " is broken. That is a problem with the drill, not your code.")));
+      box.append(el("pre", "tb", k.load_error.error));
+      return;
+    }
+    const pass = k.total > 0 && k.passed === k.total;
+    sum.textContent = "Check: " + k.passed + " of " + k.total + " passed." + stale;
+    box.append(el("div", "verdict " + (pass ? "pass" : "fail"), pass ? "✓ Pass. All " + plural(k.total, "hidden check") + " succeed on your code." : "✗ Fail. " + k.passed + " of " + plural(k.total, "hidden check") + " succeed on your code."));
+    const ul = el("ul", "checks");
+    k.results.forEach((r, i) => ul.append(el("li", r.ok ? "ok" : "no", (r.ok ? "✓" : "✗") + " check " + (i + 1) + (r.ok ? "" : r.kind === "timeout" ? " timed out" : r.kind === "error" ? " raised" : " failed"))));
+    box.append(ul);
+    if (pass && D().purpose && k.code === code) box.append(wrapUp(D()));
+    const bad = k.results.filter((r) => !r.ok);
+    if (bad.length) {
+      const det = el("details", "spoil"), list = el("ul");
+      det.append(el("summary", "", "Show what failed (this can give the bug away)"));
+      bad.forEach((r) => list.append(el("li", "", r.name + ": " + r.message + (r.line ? " (your line " + r.line + ")" : ""))));
+      det.append(list); box.append(det);
+    }
+  } else if (c.lastAction === "eval" && c.evals.length) {
+    sum.textContent = "Console: each line gets a fresh copy of your code.";
+    c.evals.forEach((e) => {
+      box.append(el("pre", "expr", ">>> " + e.expr));
+      if (e.fault) box.append(el("pre", "tb", e.fault));
+      else if (e.load_error) box.append(el("pre", "tb", (e.load_error.phase === "code" ? "Your code raised an error while loading:\n" : "This drill's setup cell failed:\n") + e.load_error.error));
+      else {
+        if (e.stdout) box.append(el("pre", "", e.stdout.replace(/\n$/, "")));
+        if (e.value != null) box.append(el("pre", "", e.value));
+        if (e.error) box.append(el("pre", "tb", e.error));
+        if (!e.stdout && e.value == null && !e.error) box.append(el("pre", "dim", "(ran, nothing to show)"));
+      }
+    });
+    box.scrollTop = box.scrollHeight;
+  } else {
+    sum.textContent = "";
+    box.append(el("p", "say dim", "Nothing has run yet. Run executes the editor's code after the drill's setup cell; stdout and tracebacks show here. Check my fix runs the hidden test on your code. The console line below tries one call at a time."));
+  }
+}
+function answerCard(entry) { // the key for one bug, beside what was answered
+  const c = S.cur, d = D(), b = d.bugs[entry.bug], span = bugSpans()[entry.bug], card = el("div", "e card " + entry.result), head = el("div", "cardhead");
+  head.append(el("strong", "", "Line " + (span.lo === span.hi ? span.lo : span.lo + "–" + span.hi) + ": " + b.summary));
+  head.append(el("span", "chip " + (entry.result === "missed" ? "no" : "ok"), RESULT_TEXT[entry.result]), el("span", "chip", TYPES[b.type]));
+  card.append(head);
+  const part = (k, t) => { const p = el("p"); p.append(el("span", "k", k), document.createTextNode(t)); return p; };
+  card.append(part("At runtime", b.runtime), part("Why", b.explain));
+  const diff = el("div", "diff");
+  String(b.find).split("\n").forEach((l) => diff.append(el("div", "del", "- " + l)));
+  if (b.replace !== "") String(b.replace).split("\n").forEach((l) => diff.append(el("div", "add", "+ " + l)));
+  card.append(part("Fix", ""), diff);
+  const row = el("div", "cardrow"), showBtn = el("button", "btn small", "Show in editor"), fixBtn = el("button", "btn small", "Apply this fix");
+  showBtn.type = fixBtn.type = "button";
+  showBtn.addEventListener("click", () => { const s = bugSpans()[entry.bug]; Editor.show(s.lo, s.hi); });
+  const fixedCode = applyFix(Editor.get(), b);
+  fixBtn.disabled = fixedCode == null;
+  fixBtn.title = fixedCode == null ? "These lines are no longer in the editor as shipped: already fixed, or changed by hand." : "Replace the buggy lines in the editor with the key's fix.";
+  fixBtn.addEventListener("click", () => { const now = applyFix(Editor.get(), b); if (now != null) { Editor.patch(now); renderAnswer(false); const at = bugSpans()[entry.bug]; Editor.show(at.lo, at.hi); } });
+  row.append(showBtn, fixBtn);
+  card.append(row);
+  if (entry.mine) {
+    const mine = el("div", "mine"), line = (label, text) => { const p = el("p"); p.append(el("b", "", label + " "), document.createTextNode(text || "(left empty)")); return p; };
+    mine.append(line("You said, at runtime:", entry.mine.run), line("Your fix:", entry.mine.fix));
+    const ul = el("ul", "flags");
+    entry.flags.forEach((f) => ul.append(el("li", "", f.text)));
+    if (!entry.flags.length) ul.append(el("li", "good", "Delivery: short and direct. Nothing flagged by the automatic check."));
+    mine.append(ul);
+    if (entry.self === "") {
+      const ask = el("div", "ask"), yes = el("button", "btn small", "Yes, same effect"), no = el("button", "btn small", "No, mine was off");
+      yes.type = no.type = "button";
+      ask.append(el("span", "", "Did your runtime effect match the key?"), yes, no);
+      yes.addEventListener("click", () => { entry.self = "yes"; renderAnswer(false); save(); });
+      no.addEventListener("click", () => { entry.self = "no"; S.stats.habits.skipped_runtime += 1; renderAnswer(false); renderStats(); save(); });
+      mine.append(ask);
+    } else if (entry.self === "yes" || entry.self === "no") {
+      mine.append(el("p", "", entry.self === "yes" ? "You marked your runtime effect as matching the key." : "You marked your runtime effect as off."));
+    }
+    card.append(mine);
+  }
+  return card;
+}
+function doneCard() {
+  const c = S.cur, d = D(), n = (r) => c.bugs.filter((b) => b.state === r).length, box = el("div", "e say hit"), p = el("p");
+  const bits = [n("first_try") && n("first_try") + " first try", n("after_nudge") && n("after_nudge") + " after a nudge", n("missed") && n("missed") + " missed"].filter(Boolean).join(", ");
+  box.append(el("span", "label who", "That was " + (d.bugs.length === 1 ? "the only bug" : "all " + d.bugs.length + " bugs")));
+  p.textContent = bits + ". " + (c.fixed ? "The hidden test passes on your code, so this one is finished." : "Now make the code right and press Check my fix: the hidden test decides.");
+  box.append(p);
+  if (d.purpose) box.append(wrapUp(d));
+  const row = el("div", "cardrow"), nextBtn = el("button", "btn small" + (c.fixed ? " primary" : ""), "Next drill");
+  nextBtn.type = "button";
+  nextBtn.addEventListener("click", nextDrill);
+  row.append(nextBtn);
+  box.append(row);
+  return box;
+}
+function renderAnswer(toEnd) {
+  const c = S.cur, log = $("log"), stay = log.scrollTop;
+  log.textContent = "";
+  c.log.forEach((e) => {
+    if (e.k === "note") log.append(el("div", "e note", e.t));
+    else if (e.k === "try") {
+      const mine = el("div", "e try"), p = (t) => el("p", "", t);
+      mine.append(el("span", "label who", "Your answer"), p("Line " + e.mine.line));
+      if (e.mine.run) mine.append(p("At runtime: " + e.mine.run));
+      if (e.mine.fix) mine.append(p("Fix: " + e.mine.fix));
+      const say = el("div", "e say " + (e.verdict === "hit" ? "hit" : e.verdict === "miss" ? "miss" : ""));
+      say.append(el("p", "", e.t));
+      log.append(mine, say);
+    } else if (e.k === "nudge") { const n = el("div", "e say nudge"); n.append(el("p", "", e.t)); log.append(n); }
+    else if (e.k === "answer" && c.bugs[e.bug]) log.append(answerCard(e));
+    else if (e.k === "done") log.append(doneCard());
+  });
+  const over = allResolved();
+  ["ansLine", "ansRun", "ansFix", "submit", "stuck", "useCursor"].forEach((id) => { $(id).disabled = over; });
+  $("stuck").textContent = c.pending >= 0 ? "Show the answer" : "I'm stuck";
+  $("stuck").title = c.pending >= 0 ? "Shows the answer for the bug you were nudged towards. It counts as missed." : "Gives one nudge: the kind of bug and where to look.";
+  if (toEnd) log.scrollTop = log.scrollHeight; else log.scrollTop = stay;
+}
+function renderControls() {
+  $("run").disabled = pyBusy; $("check").disabled = pyBusy; $("evalBtn").disabled = pyBusy;
+}
+function renderBrowse() {
+  const body = $("browseBody"), curId = S.cur ? S.cur.id : "";
+  body.textContent = "";
+  $("browseSum").textContent = Object.keys(S.done).length + " of " + DRILLS.length + " finished";
+  const groups = [[MOCK, "Mock interview: mixed long files"]].concat(TOPIC_GROUPS.flatMap(([, keys]) => keys.map((k) => [k, TYPES[k]])));
+  groups.forEach(([key, name]) => {
+    const rows = DRILLS.filter((d) => d.topic === key).sort((a, b) => SIZES.indexOf(a.level) - SIZES.indexOf(b.level));
+    if (!rows.length) return;
+    body.append(el("h3", "", name));
+    rows.forEach((d) => {
+      const btn = el("button", "rowbtn" + (d.id === curId ? " cur" : "")), rec = S.done[d.id];
+      btn.type = "button";
+      btn.dataset.id = d.id;
+      const found = rec ? rec.results.filter((r) => r !== "missed").length : 0;
+      btn.append(el("span", "size", LEVELS[d.level].label), el("span", "name", d.title),
+        el("span", "st", d.id === curId ? "open now" : rec ? "finished: " + found + " of " + rec.results.length + " found, " + clockText(rec.secs) : S.seen.includes(d.id) ? "opened" : "new"));
+      btn.addEventListener("click", () => { $("browse").close(); S.prefs.topic = d.topic; S.prefs.level = d.level; openDrill(d); });
+      body.append(btn);
+    });
+  });
+}
+function renderAll() { renderPicker(); applyView(); renderDrill(); renderStats(); renderHelp(); renderOutput(); setTab(S.cur.tab); renderAnswer(true); renderControls(); $("clock").textContent = clockText(S.cur.secs); }
+
+/* ------------------------------------------------------------------ actions: run, check, console */
+async function pyAction(kind, expr) {
+  if (pyBusy) return;
+  const c = S.cur, d = D(), code = Editor.get();
+  pyBusy = true; renderControls(); setTab("out");
+  $("outSum").textContent = Py.state().phase === "ready" ? (kind === "run" ? "Running..." : kind === "check" ? "Checking..." : "Evaluating...") : "Waiting for Python to load...";
+  let rec;
+  try {
+    const job = kind === "run" ? { kind, setup: d.setup, code } : kind === "check" ? { kind, setup: d.setup, code, tests: d.tests } : { kind, setup: d.setup, code, expr };
+    rec = Object.assign({ code }, await Py.run(job));
+  } catch (e) { rec = { code, fault: pyFault(e) }; }
+  pyBusy = false;
+  if (S.cur !== c) { renderOutput(); renderControls(); return; }
+  if (kind === "run") c.lastRun = rec;
+  else if (kind === "eval") { rec.expr = expr; c.evals.push(rec); c.evals = c.evals.slice(-8); }
+  else {
+    c.lastCheck = rec;
+    if (!rec.fault && !rec.load_error && rec.total > 0 && rec.passed === rec.total && !c.fixed) {
+      c.fixed = true; S.stats.fixes += 1;
+      if (!allResolved()) c.log.push({ k: "note", t: "The hidden test passes on your code. Answers are still open here: give them, or move on." });
+      finishIfDone(); renderStats(); renderDrill(); renderPicker(); renderAnswer(true);
+    }
+  }
+  c.lastAction = kind;
+  renderOutput(); renderControls(); save();
+}
+
+/* ------------------------------------------------------------------ wiring */
+function start() {
+  if (!DRILLS.length || !HARNESS_PY) {
+    $("work").textContent = "";
+    const box = el("div", "fatal");
+    box.append(el("h2", "", "The drill files did not load"), el("p", "", "This page needs drills.js and harness.js beside index.html. Open index.html from the project folder, or serve the whole folder."));
+    $("work").append(box);
+    $("session").hidden = true;
+    return;
+  }
+  try { adopt(JSON.parse(localStorage.getItem(STORE_KEY) || "null")); } catch (e) { /* no saved progress, or storage is unavailable */ }
+  Editor.init(() => pyAction("run"));
+  if (S.cur) { Editor.set(S.cur.code); renderAll(); }
+  else openDrill(poolFor("mixed", "drill")[0] || DRILLS[0]);
+  Editor.onChange(() => {
+    S.cur.code = Editor.get();
+    const s = $("outSum");
+    if (S.cur.lastAction !== "eval" && s.textContent && !/edited since\.$/.test(s.textContent) && !pyBusy) s.textContent += " Code edited since.";
+    save();
+  });
+
+  const stat = $("pyStat");
+  Py.onChange((st) => {
+    stat.className = "pystat " + st.phase;
+    stat.textContent = st.phase === "ready" ? "Python ready" : st.phase === "failed" ? "Python did not load" : "Loading Python";
+    stat.title = st.phase === "failed" ? st.error + " The runtime is fetched from cdn.jsdelivr.net, which needs an internet connection the first time. Click to retry." : "";
+    stat.style.cursor = st.phase === "failed" ? "pointer" : "";
+    stat.dataset.source = st.phase === "ready" ? Py.source() : "";
+  });
+  stat.addEventListener("click", () => Py.retry());
+  Py.start();
+
+  $("run").addEventListener("click", () => pyAction("run"));
+  $("check").addEventListener("click", () => pyAction("check"));
+  $("resetCode").addEventListener("click", () => { Editor.set(D().code); renderAnswer(false); });
+  $("next").addEventListener("click", nextDrill);
+  $("toggleTask").addEventListener("click", () => { S.prefs.showTask = !S.prefs.showTask; applyView(); save(); });
+  $("toggleScore").addEventListener("click", () => { S.prefs.showScore = !S.prefs.showScore; applyView(); save(); });
+  $("topic").addEventListener("change", (e) => { S.prefs.topic = e.target.value; if (S.prefs.topic === MOCK) S.prefs.level = "long"; renderPicker(); save(); });
+  $("level").addEventListener("change", (e) => { S.prefs.level = e.target.value; renderPicker(); save(); });
+  $("tabOut").addEventListener("click", () => { setTab("out"); save(); });
+  $("tabHelp").addEventListener("click", () => { setTab("help"); save(); });
+  $("howMany").addEventListener("click", () => { S.cur.showCount = true; renderDrill(); save(); });
+  $("useCursor").addEventListener("click", () => { $("ansLine").value = Editor.cursorLine(); $("ansRun").focus(); });
+  $("ansForm").addEventListener("submit", (e) => { e.preventDefault(); submitAnswer(); });
+  $("stuck").addEventListener("click", stuck);
+  ["ansRun", "ansFix"].forEach((id) => $(id).addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submitAnswer(); } }));
+  $("browseBtn").addEventListener("click", () => { renderBrowse(); $("browse").showModal(); });
+  $("browseClose").addEventListener("click", () => $("browse").close());
+  $("aboutBtn").addEventListener("click", () => $("about").showModal());
+  $("aboutClose").addEventListener("click", () => $("about").close());
+  [$("browse"), $("about")].forEach((dlg) => dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); })); // a click on the backdrop closes it
+
+  /* the bar between the editor and the console: drag it, or focus it and use the arrow keys; double-click resets */
+  const split = $("split"), left = $("left");
+  const setOut = (px) => {
+    const room = left.getBoundingClientRect().height - $("taskBox").getBoundingClientRect().height - 10 - 12 - 120;
+    S.prefs.outH = Math.round(Math.max(96, Math.min(Math.max(96, room), px)));
+    applyView(); save();
+  };
+  split.addEventListener("pointerdown", (e) => { split.setPointerCapture(e.pointerId); split.classList.add("drag"); e.preventDefault(); });
+  split.addEventListener("pointermove", (e) => { if (split.classList.contains("drag")) setOut(left.getBoundingClientRect().bottom - e.clientY - 6); });
+  ["pointerup", "pointercancel"].forEach((n) => split.addEventListener(n, () => split.classList.remove("drag")));
+  split.addEventListener("dblclick", () => { S.prefs.outH = 0; applyView(); save(); });
+  split.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    e.preventDefault();
+    setOut($("outPane").getBoundingClientRect().height + (e.key === "ArrowUp" ? 32 : -32));
+  });
+  window.addEventListener("resize", () => { if (S.prefs.outH) setOut(S.prefs.outH); });
+
+  /* console line: Enter evaluates, Up and Down walk the history */
+  const hist = [];
+  let histAt = 0;
+  $("consoleForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const expr = $("expr").value.trim();
+    if (!expr || pyBusy) return;
+    if (hist[hist.length - 1] !== expr) hist.push(expr);
+    histAt = hist.length; $("expr").value = "";
+    pyAction("eval", expr);
+  });
+  $("expr").addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    e.preventDefault();
+    histAt = Math.max(0, Math.min(hist.length, histAt + (e.key === "ArrowUp" ? -1 : 1)));
+    $("expr").value = hist[histAt] || "";
+  });
+
+  let armed = 0;
+  $("resetAll").addEventListener("click", (e) => {
+    const btn = e.currentTarget;
+    if (!armed) { btn.textContent = "Click again to clear score and progress"; armed = setTimeout(() => { armed = 0; btn.textContent = "Reset progress"; }, 4000); return; }
+    clearTimeout(armed); armed = 0; btn.textContent = "Reset progress";
+    S.stats = freshStats(); S.done = {}; S.seen = [];
+    openDrill(BY_ID.get(S.cur.id));
+  });
+
+  setInterval(() => { // the stopwatch counts only while the page is in view and the drill is not finished
+    const c = S.cur;
+    if (document.visibilityState !== "visible" || (c.fixed && allResolved())) return;
+    c.secs += 1;
+    $("clock").textContent = clockText(c.secs);
+    if (c.secs % 15 === 0) save();
+  }, 1000);
+  window.addEventListener("pagehide", flush);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flush(); });
+}
+start();
+})();
+</script>
+</body>
+</html>

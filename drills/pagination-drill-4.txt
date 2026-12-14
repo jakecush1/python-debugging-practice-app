@@ -1,0 +1,69 @@
+===META===
+topic: pagination
+level: drill
+try: get_page(3)
+===TITLE===
+Collect order ids
+===TASK===
+fetch_orders() should return all 7 order ids from the three pages of the orders API.
+===SETUP===
+ORDERS = [101, 102, 103, 104, 105, 106, 107]
+CALLS = {"n": 0}
+
+
+def reset():
+    CALLS["n"] = 0
+
+
+def get_page(page):
+    CALLS["n"] += 1
+    if CALLS["n"] > 50:
+        raise RuntimeError("get_page called more than 50 times (infinite loop?)")
+    if page < 1:
+        raise ValueError("pages start at 1")
+    return {"orders": ORDERS[(page - 1) * 3:page * 3], "page": page, "pages": 3}
+===CODE===
+def fetch_orders():
+    """Return every order id, lowest first.
+
+    get_page(page) returns {"orders": [...], "page": n, "pages": total}.
+    Pages start at 1.
+    """
+    orders = []
+    page = 1
+    pages = 1
+    while page <= pages:
+        data = get_page(page)
+        pages = data["pages"]
+        orders = data["orders"]
+        page += 1
+    return orders
+
+
+if __name__ == "__main__":
+    print("orders:", fetch_orders(), "after", CALLS["n"], "calls")
+===HELPERS===
+get_page(page) -> {"orders": [...], "page": n, "pages": 3}
+    Fake orders API: 3 order ids per page, pages from 1.
+ORDERS
+    The 7 ids on the server, 101 to 107.
+CALLS
+    {"n": how many times get_page has been called}.
+===TESTS===
+def test_all_orders():
+    got = fetch_orders()
+    assert got == [101, 102, 103, 104, 105, 106, 107], "expected the 7 order ids, got %r" % (got,)
+
+
+def test_reads_each_page_once():
+    fetch_orders()
+    assert CALLS["n"] == 3, "there are 3 pages, but %d calls were made" % CALLS["n"]
+===BUG===
+summary: each page replaces the list instead of being added to it
+runtime: All three pages are fetched, but "orders = data[...]" throws away what was collected so far each time. After the loop orders holds only the last page, so the function returns [107]. No exception.
+explain: Assignment rebinds the name to the new page. To accumulate, add the page to the existing list: orders.extend(data["orders"]).
+---find---
+        orders = data["orders"]
+---replace---
+        orders.extend(data["orders"])
+===END===

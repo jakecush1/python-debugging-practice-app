@@ -1,0 +1,138 @@
+===META===
+topic: batching
+level: file
+try: chunk(valid_tokens(DEVICES), 5)
+===TITLE===
+Push notification fan-out
+===TASK===
+notify_all(devices, message) should send the message to each of the 11 valid device tokens exactly once, in batches of at most 5.
+===SETUP===
+MAX_BATCH = 5
+SENT = []
+DEVICES = [{"user": "u%d" % n, "token": "tok-%02d" % n} for n in range(1, 12)]
+DEVICES.insert(3, {"user": "u90", "token": None})
+DEVICES.append({"user": "u91", "token": "tok-02"})
+_calls = {"send": 0}
+
+
+def reset():
+    SENT.clear()
+    _calls["send"] = 0
+
+
+def send(batch):
+    _calls["send"] += 1
+    if _calls["send"] > 200:
+        raise RuntimeError("send called too many times (infinite loop?)")
+    if not isinstance(batch, list) or not batch:
+        raise ValueError("send() needs a non-empty list")
+    if len(batch) > MAX_BATCH:
+        raise ValueError("batch too large: %d items, the limit is %d" % (len(batch), MAX_BATCH))
+    SENT.append([dict(item) for item in batch])
+    return {"accepted": len(batch)}
+===CODE===
+"""Send a push notification to every registered device, in batches."""
+
+BATCH_SIZE = 5
+
+
+def chunk(items, size):
+    """Split items into consecutive lists of at most size items.
+
+    chunk([1, 2, 3, 4, 5], 2) returns [[1, 2], [3, 4], [5]].
+    Returns [] when there are no items.
+    """
+    chunks = []
+    for start in range(0, len(items) - 1, size):
+        chunks.append(items[start:start + size])
+    return chunks
+
+
+def valid_tokens(devices):
+    """Return the push tokens of the devices that have one.
+
+    Skips devices whose token is missing or None, and drops duplicates,
+    keeping first-seen order.
+    """
+    tokens = []
+    for device in devices:
+        token = device.get("token")
+        if token and token not in tokens:
+            tokens.append(token)
+    return tokens
+
+
+def notify_all(devices, message):
+    """Send message to every valid token and return how many were accepted.
+
+    send(batch) takes a list of at most 5 {"token": ..., "message": ...}
+    dicts and returns {"accepted": n}.
+    """
+    accepted = 0
+    payload = []
+    for tokens in chunk(valid_tokens(devices), BATCH_SIZE):
+        for token in tokens:
+            payload.append({"token": token, "message": message})
+        accepted += send(payload)["accepted"]
+    return accepted
+
+
+if __name__ == "__main__":
+    tokens = valid_tokens(DEVICES)
+    print("valid tokens:", len(tokens))
+    print("chunk sizes:", [len(c) for c in chunk(tokens, BATCH_SIZE)])
+    print("accepted:", notify_all(DEVICES, "Your order has shipped"))
+    print("batches sent:", [len(b) for b in SENT])
+===HELPERS===
+send(batch) -> {"accepted": n}
+    Fake push API. Takes a non-empty list of at most MAX_BATCH (5) dicts like {"token": "tok-01", "message": "hi"}.
+    Raises ValueError for an empty or oversized batch.
+SENT
+    Every batch the fake API has accepted so far, in order. Print [len(b) for b in SENT] after a run.
+DEVICES
+    13 registered devices, each {"user": str, "token": str or None}. One has no token and one repeats "tok-02",
+    so there are 11 distinct valid tokens.
+===TESTS===
+def test_chunk_example():
+    assert chunk([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]], "chunk([1..5], 2) should be [[1, 2], [3, 4], [5]], got %r" % (chunk([1, 2, 3, 4, 5], 2),)
+
+
+def test_chunk_keeps_a_single_leftover():
+    sizes = [len(c) for c in chunk(list(range(11)), 5)]
+    assert sizes == [5, 5, 1], "11 items in fives should be [5, 5, 1], got %r" % (sizes,)
+
+
+def test_chunk_empty_and_exact():
+    assert chunk([], 3) == [], "no items should give []"
+    assert chunk([1, 2, 3, 4], 2) == [[1, 2], [3, 4]], "an exact multiple should give full chunks only"
+
+
+def test_everyone_notified_once():
+    got = notify_all(DEVICES, "hi")
+    sent = [item["token"] for batch in SENT for item in batch]
+    assert got == 11 and len(sent) == 11 and len(set(sent)) == 11, "expected 11 tokens notified once each; accepted=%r, sent=%d" % (got, len(sent))
+
+
+def test_two_batches():
+    devices = [{"token": "t%d" % n} for n in range(8)]
+    assert notify_all(devices, "hi") == 8, "8 devices should all be accepted"
+    assert [len(b) for b in SENT] == [5, 3], "expected batches of 5 and 3, got %r" % ([len(b) for b in SENT],)
+===BUG===
+summary: range stops one short, dropping a lone last item
+runtime: With 11 tokens, range(0, 10, 5) yields 0 and 5, so the chunks are [5, 5] and the 11th token is never put in a chunk. Whenever the final chunk would hold exactly one item, it is lost. No exception.
+explain: range() already excludes its stop value, so the stop should be len(items). Subtracting 1 cuts off a start index that falls on the last item.
+---find---
+    for start in range(0, len(items) - 1, size):
+---replace---
+    for start in range(0, len(items), size):
+===BUG===
+summary: payload list is never reset between batches
+runtime: The first batch sends 5 items. payload still holds them when the second chunk is appended, so the second call sends 10 items and the fake API raises ValueError: batch too large: 10 items, the limit is 5.
+explain: payload is created once, before the loop, so it keeps growing. It has to start empty for each chunk, which means creating it inside the loop.
+---find---
+    payload = []
+    for tokens in chunk(valid_tokens(devices), BATCH_SIZE):
+---replace---
+    for tokens in chunk(valid_tokens(devices), BATCH_SIZE):
+        payload = []
+===END===

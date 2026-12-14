@@ -1,0 +1,353 @@
+===META===
+topic: mutable_state
+level: long
+try: new_board("demo")
+===TITLE===
+Task board state
+===TASK===
+The board helpers should keep every board, card, snapshot and returned list independent, so that changing one never silently changes another.
+===SETUP===
+def reset():
+    pass
+===CODE===
+"""State handling for a small task board.
+
+A board is a dict:
+    {"name": ..., "columns": [names], "cards": {id: card}, "order": {column: [card ids]}, "next_id": n}
+A card is a dict:
+    {"id": n, "title": ..., "column": ..., "tags": [...], "meta": {...}}
+
+Several boards exist at once, cards get duplicated, and the undo history
+keeps snapshots, so it matters which functions share objects and which
+hand out copies. Each docstring says which it is.
+"""
+import copy
+
+DEFAULT_COLUMNS = ["todo", "doing", "done"]
+
+
+def new_board(name):
+    """Return a new, empty board with its own copy of the default columns."""
+    columns = DEFAULT_COLUMNS
+    return {"name": name, "columns": columns, "cards": {}, "order": {column: [] for column in columns}, "next_id": 1}
+
+
+def new_card(card_id, title, column, meta={}):
+    """Return a new card. Without meta, the card gets an empty dict of its own."""
+    return {"id": card_id, "title": title, "column": column, "tags": [], "meta": meta}
+
+
+def add_card(board, title, column="todo"):
+    """Add a card to the end of a column and return its id."""
+    card_id = board["next_id"]
+    board["next_id"] += 1
+    board["cards"][card_id] = new_card(card_id, title, column)
+    board["order"][column].append(card_id)
+    return card_id
+
+
+def move_card(board, card_id, column):
+    """Move a card to the end of another column, in place."""
+    card = board["cards"][card_id]
+    board["order"][card["column"]].remove(card_id)
+    board["order"][column].append(card_id)
+    card["column"] = column
+
+
+def cards_in(board, column):
+    """Return the ids of the cards in a column, top to bottom.
+
+    The result is a new list: the caller may change it freely without
+    affecting the board.
+    """
+    return board["order"][column]
+
+
+def titles_in(board, column):
+    """Return the titles of the cards in a column, top to bottom."""
+    return [board["cards"][card_id]["title"] for card_id in board["order"][column]]
+
+
+def tag_card(board, card_id, tag):
+    """Add a tag to a card unless it already has it."""
+    tags = board["cards"][card_id]["tags"]
+    if tag not in tags:
+        tags.append(tag)
+
+
+def set_owner(board, card_id, owner):
+    """Record who owns a card, in the card's meta."""
+    board["cards"][card_id]["meta"]["owner"] = owner
+
+
+def owner_of(board, card_id):
+    """Return the card's owner, or None when nobody owns it."""
+    return board["cards"][card_id]["meta"].get("owner")
+
+
+def duplicate_card(board, card_id):
+    """Add an independent copy of a card to the same column and return the new id.
+
+    The copy's title ends in " (copy)". Later changes to the copy, such
+    as new tags, must not show up on the original.
+    """
+    clone = board["cards"][card_id]
+    new_id = board["next_id"]
+    board["next_id"] += 1
+    clone["id"] = new_id
+    clone["title"] += " (copy)"
+    board["cards"][new_id] = clone
+    board["order"][clone["column"]].append(new_id)
+    return new_id
+
+
+def with_columns(columns, extra):
+    """Return a new list: columns followed by the extra column names.
+
+    The list passed in is not changed.
+    """
+    columns += extra
+    return columns
+
+
+def add_columns(board, extra):
+    """Give a board extra columns, in place."""
+    board["columns"] = with_columns(board["columns"], extra)
+    for column in extra:
+        board["order"][column] = []
+
+
+def rename_column(board, old, new):
+    """Rename one of a board's columns, in place."""
+    board["columns"][board["columns"].index(old)] = new
+    board["order"][new] = board["order"].pop(old)
+    for card in board["cards"].values():
+        if card["column"] == old:
+            card["column"] = new
+
+
+def snapshot(board, history):
+    """Save the board's current state on the history list, for undo.
+
+    The saved state must not change when the board is edited afterwards.
+    """
+    history.append(dict(board))
+
+
+def undo(history):
+    """Remove and return the most recent snapshot, or None when there is none."""
+    return history.pop() if history else None
+
+
+def remove_card(board, card_id):
+    """Delete a card from the board, in place. Raises KeyError for an unknown id."""
+    card = board["cards"].pop(card_id)
+    board["order"][card["column"]].remove(card_id)
+
+
+def move_to_top(board, card_id):
+    """Move a card to the top of its own column, in place."""
+    ids = board["order"][board["cards"][card_id]["column"]]
+    ids.remove(card_id)
+    ids.insert(0, card_id)
+
+
+def clone_board(board, name):
+    """Return an independent copy of a board under a new name."""
+    twin = copy.deepcopy(board)
+    twin["name"] = name
+    return twin
+
+
+def tags_in_use(board):
+    """Return every tag used on the board, sorted, without repeats."""
+    return sorted({tag for card in board["cards"].values() for tag in card["tags"]})
+
+
+def counts(board):
+    """Return {column: number of cards} for every column, in column order."""
+    return {column: len(board["order"][column]) for column in board["columns"]}
+
+
+def over_limit(board, limit):
+    """Return the columns holding more than limit cards."""
+    return [column for column, count in counts(board).items() if count > limit]
+
+
+def tagged(board, tag):
+    """Return the ids of the cards carrying a tag, lowest id first."""
+    return sorted(card_id for card_id, card in board["cards"].items() if tag in card["tags"])
+
+
+def find_card(board, title):
+    """Return the id of the first card with that exact title, or None."""
+    for card_id in sorted(board["cards"]):
+        if board["cards"][card_id]["title"] == title:
+            return card_id
+    return None
+
+
+def board_lines(board):
+    """Return the board as text: one line per column with its card titles."""
+    return ["%s: %s" % (column, ", ".join(titles_in(board, column)) or "-") for column in board["columns"]]
+
+
+def unowned(board):
+    """Return the ids of the cards nobody owns, lowest first."""
+    return sorted(card_id for card_id in board["cards"] if owner_of(board, card_id) is None)
+
+
+if __name__ == "__main__":
+    work, home = new_board("work"), new_board("home")
+    first = add_card(work, "Write report")
+    second = add_card(work, "Book room")
+    set_owner(work, first, "ana")
+    print("owner of the second card:", owner_of(work, second))
+    history = []
+    snapshot(work, history)
+    move_card(work, first, "done")
+    print("in the snapshot, todo holds:", history[0]["order"]["todo"])
+    copy_id = duplicate_card(work, second)
+    tag_card(work, copy_id, "urgent")
+    print("\n".join(board_lines(work)), "| tagged urgent:", tagged(work, "urgent"))
+    rename_column(work, "doing", "in progress")
+    print("home board columns:", home["columns"], "| defaults:", DEFAULT_COLUMNS)
+===HELPERS===
+No helpers in this drill.
+    Everything is in your code. Build boards with new_board(), fill them with add_card(), and print board_lines(board)
+    or the dicts themselves to watch what changes.
+DEFAULT_COLUMNS (in your code)
+    ["todo", "doing", "done"], the columns every new board starts with.
+===TESTS===
+def _board():
+    board = new_board("work")
+    for title in ("Write report", "Book room", "Order lunch"):
+        add_card(board, title)
+    return board
+
+
+def test_boards_have_their_own_columns():
+    work, home = new_board("work"), new_board("home")
+    rename_column(work, "doing", "in progress")
+    assert home["columns"] == ["todo", "doing", "done"], "renaming a column on one board changed another: %r" % (home["columns"],)
+    assert DEFAULT_COLUMNS == ["todo", "doing", "done"], "DEFAULT_COLUMNS was changed: %r" % (DEFAULT_COLUMNS,)
+
+
+def test_cards_have_their_own_meta():
+    board = _board()
+    set_owner(board, 1, "ana")
+    assert owner_of(board, 1) == "ana" and owner_of(board, 2) is None, "card 2 has no owner, got %r" % (owner_of(board, 2),)
+    assert unowned(board) == [2, 3], "cards 2 and 3 are unowned, got %r" % (unowned(board),)
+
+
+def test_cards_in_returns_a_copy():
+    board = _board()
+    ids = cards_in(board, "todo")
+    assert ids == [1, 2, 3], "todo holds cards 1, 2 and 3"
+    ids.clear()
+    assert titles_in(board, "todo") == ["Write report", "Book room", "Order lunch"], "emptying the returned list emptied the board's column"
+
+
+def test_duplicate_is_independent():
+    board = _board()
+    new_id = duplicate_card(board, 2)
+    tag_card(board, new_id, "urgent")
+    assert board["cards"][2]["title"] == "Book room" and board["cards"][2]["id"] == 2, "the original card was changed: %r" % (board["cards"][2],)
+    assert board["cards"][new_id]["title"] == "Book room (copy)" and tagged(board, "urgent") == [new_id], "only the copy should be tagged, got %r" % (tagged(board, "urgent"),)
+    assert titles_in(board, "todo") == ["Write report", "Book room", "Order lunch", "Book room (copy)"], "the column is off: %r" % (titles_in(board, "todo"),)
+
+
+def test_with_columns_leaves_its_argument_alone():
+    base = ["todo", "done"]
+    assert with_columns(base, ["review"]) == ["todo", "done", "review"], "the new list should have the extra column"
+    assert base == ["todo", "done"], "the list passed in was changed: %r" % (base,)
+
+
+def test_snapshot_survives_later_edits():
+    board = _board()
+    history = []
+    snapshot(board, history)
+    move_card(board, 1, "done")
+    add_card(board, "New idea")
+    saved = undo(history)
+    assert saved["order"]["todo"] == [1, 2, 3] and saved["order"]["done"] == [], "the snapshot should show the board as it was, got %r" % (saved["order"],)
+    assert saved["cards"][1]["column"] == "todo" and 4 not in saved["cards"] and undo(history) is None, "the snapshot's cards changed after it was taken"
+
+
+def test_moves_counts_and_lines():
+    board = _board()
+    move_card(board, 2, "doing")
+    add_columns(board, ["review"])
+    assert counts(board) == {"todo": 2, "doing": 1, "done": 0, "review": 0} and over_limit(board, 1) == ["todo"], "counts or over_limit is off: %r" % (counts(board),)
+    assert board_lines(board) == ["todo: Write report, Order lunch", "doing: Book room", "done: -", "review: -"] and find_card(board, "Order lunch") == 3 and find_card(board, "x") is None, "lines or find_card is off"
+    twin = clone_board(board, "copy")
+    move_to_top(board, 3)
+    remove_card(board, 2)
+    tag_card(board, 1, "b"); tag_card(board, 3, "a"); tag_card(board, 3, "b")
+    assert titles_in(board, "todo") == ["Order lunch", "Write report"] and counts(board)["doing"] == 0 and tags_in_use(board) == ["a", "b"], "move_to_top, remove_card or tags_in_use is off"
+    assert twin["name"] == "copy" and titles_in(twin, "doing") == ["Book room"] and tags_in_use(twin) == [], "the cloned board changed with the original"
+===REVIEW===
+purpose: The state layer of a task board: it creates boards and cards, moves, tags and duplicates cards, changes columns, and keeps snapshots for undo. The recurring question in the code is which functions change an object in place and which return an independent copy.
+better: Model Board and Card as classes (or frozen dataclasses with "replace") so that copying and mutation happen in a few well-named methods, not in ad-hoc dict handling.
+better: Decide on one rule, for example "getters return copies, commands mutate", and write a test for each function that changes an input and checks what else moved.
+better: Store undo history as small change records (card 1 moved from todo to done) rather than deep copies of the whole board.
+===BUG===
+type: mutable_state
+summary: every board uses the DEFAULT_COLUMNS list itself
+runtime: columns is just another name for DEFAULT_COLUMNS, so all boards hold the same list object. rename_column(work, "doing", "in progress") changes that shared list: the home board's columns and DEFAULT_COLUMNS itself now read ["todo", "in progress", "done"], while home's order dict still has a "doing" key. No exception here, but counts(home) would then raise KeyError.
+explain: Assigning a list does not copy it. A new board needs its own list: list(DEFAULT_COLUMNS).
+---find---
+    columns = DEFAULT_COLUMNS
+---replace---
+    columns = list(DEFAULT_COLUMNS)
+===BUG===
+type: mutable_state
+summary: the default meta dict is shared by every card created without one
+runtime: meta={} is evaluated once, when the function is defined. Every card made through add_card() gets that same dict, so set_owner(board, 1, "ana") makes ana the owner of every card: owner_of(board, 2) returns "ana" and unowned(board) is empty. No exception.
+explain: A mutable default value lives as long as the function and is shared between calls. Use None as the default and create a new dict inside the function.
+---find---
+def new_card(card_id, title, column, meta={}):
+    """Return a new card. Without meta, the card gets an empty dict of its own."""
+    return {"id": card_id, "title": title, "column": column, "tags": [], "meta": meta}
+---replace---
+def new_card(card_id, title, column, meta=None):
+    """Return a new card. Without meta, the card gets an empty dict of its own."""
+    return {"id": card_id, "title": title, "column": column, "tags": [], "meta": {} if meta is None else meta}
+===BUG===
+type: mutable_state
+summary: hands out the board's own list of card ids
+runtime: cards_in() returns the very list stored in board["order"]. When the caller empties or reorders what it was given, the board's column changes with it: after ids.clear() the todo column has no cards. No exception.
+explain: The docstring promises a new list. Returning list(...) of the internal one gives the caller a copy to play with.
+---find---
+    return board["order"][column]
+---replace---
+    return list(board["order"][column])
+===BUG===
+type: mutable_state
+summary: the "copy" is the original card under a second name
+runtime: clone = board["cards"][card_id] does not copy anything. Setting clone["id"] and adding " (copy)" to the title changes the original card, and the same dict is then stored under the new id as well. Card 2 now has id 4 and the title "Book room (copy)", the column shows the copy title twice, and tagging the copy tags the original too. No exception.
+explain: To get an independent card, including its own tags list and meta dict, the card has to be deep-copied before it is changed.
+---find---
+    clone = board["cards"][card_id]
+---replace---
+    clone = copy.deepcopy(board["cards"][card_id])
+===BUG===
+type: mutable_state
+summary: += extends the caller's list in place
+runtime: For a list, columns += extra is the same as columns.extend(extra): it changes the object the caller passed in. with_columns(base, ["review"]) returns the right contents, but base itself is now ["todo", "done", "review"]. No exception.
+explain: += on a list mutates it, whereas + builds a new list. The contract here is "new list, argument untouched": return columns + extra.
+---find---
+    columns += extra
+    return columns
+---replace---
+    return columns + extra
+===BUG===
+type: mutable_state
+summary: the snapshot is a shallow copy that still shares the cards and columns
+runtime: dict(board) copies only the top level. The snapshot's "cards" and "order" are the same objects the live board uses, so moving card 1 to done afterwards changes the snapshot too: its todo column reads [2, 3, 4], without card 1 and with the card that was added later. Undo returns the current state, not the old one. No exception.
+explain: A snapshot of nested data has to copy every level. copy.deepcopy(board) does that.
+---find---
+    history.append(dict(board))
+---replace---
+    history.append(copy.deepcopy(board))
+===END===

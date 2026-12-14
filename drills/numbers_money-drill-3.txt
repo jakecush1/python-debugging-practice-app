@@ -1,0 +1,53 @@
+===META===
+topic: numbers_money
+level: drill
+try: round(19.99 * 0.0875, 2)
+===TITLE===
+Sales tax on a receipt
+===TASK===
+sales_tax(subtotal) should return the tax rounded to the cent, so that receipt(19.99) shows a tax of 1.75 and a total of 21.74.
+===SETUP===
+def reset():
+    pass
+===CODE===
+TAX_RATE = 0.0875
+
+
+def sales_tax(subtotal):
+    """Return the tax due on subtotal, rounded to cents."""
+    return round(subtotal * TAX_RATE)
+
+
+def receipt(subtotal):
+    """Return the three lines of a receipt: subtotal, tax and total."""
+    tax = sales_tax(subtotal)
+    return ["subtotal %8.2f" % subtotal, "tax      %8.2f" % tax, "total    %8.2f" % (subtotal + tax)]
+
+
+if __name__ == "__main__":
+    print("\n".join(receipt(19.99)))
+    print("tax on 4.00:", sales_tax(4.00))
+===HELPERS===
+TAX_RATE (in your code)
+    0.0875, that is 8.75 percent. The tax on 19.99 is 1.749125, which is 1.75 to the cent.
+===TESTS===
+def test_tax_to_the_cent():
+    assert sales_tax(19.99) == 1.75, "the tax on 19.99 is 1.75, got %r" % (sales_tax(19.99),)
+    assert sales_tax(4.00) == 0.35 and sales_tax(100) == 8.75, "the tax on 4.00 is 0.35 and on 100 it is 8.75"
+
+
+def test_receipt():
+    assert receipt(19.99) == ["subtotal    19.99", "tax          1.75", "total       21.74"], "receipt is off: %r" % (receipt(19.99),)
+
+
+def test_zero():
+    assert sales_tax(0) == 0, "no subtotal, no tax"
+===BUG===
+summary: round() with no second argument rounds to whole dollars
+runtime: round(19.99 * 0.0875) is round(1.749125), which is 2. The receipt charges 2.00 tax where 1.75 is due, and sales_tax(4.00) returns 0: no tax at all on a four-dollar sale. No exception.
+explain: round(x) rounds to the nearest whole number. To keep cents, pass the number of decimal places: round(x, 2).
+---find---
+    return round(subtotal * TAX_RATE)
+---replace---
+    return round(subtotal * TAX_RATE, 2)
+===END===

@@ -1,0 +1,57 @@
+===META===
+topic: docstring_contract
+level: drill
+try: price_range(PRICES)
+===TITLE===
+Price range
+===TASK===
+price_range(prices) should return (lowest, highest), so that spread() comes out as a positive difference.
+===SETUP===
+PRICES = [19.5, 4.0, 12.25, 30.0, 8.75]
+
+
+def reset():
+    pass
+===CODE===
+def price_range(prices):
+    """Return (lowest, highest) for a non-empty list of prices."""
+    return max(prices), min(prices)
+
+
+def spread(prices):
+    """Return the highest price minus the lowest."""
+    low, high = price_range(prices)
+    return high - low
+
+
+def describe(prices):
+    """Return a line such as "from 4.00 to 30.00"."""
+    low, high = price_range(prices)
+    return "from %.2f to %.2f" % (low, high)
+
+
+if __name__ == "__main__":
+    print(describe(PRICES), "| spread:", spread(PRICES))
+===HELPERS===
+PRICES
+    Sample input: [19.5, 4.0, 12.25, 30.0, 8.75]. The lowest is 4.0 and the highest 30.0.
+===TESTS===
+def test_price_range_order():
+    assert price_range(PRICES) == (4.0, 30.0), "expected (4.0, 30.0), got %r" % (price_range(PRICES),)
+
+
+def test_spread_is_positive():
+    assert spread(PRICES) == 26.0, "30.0 minus 4.0 is 26.0, got %r" % (spread(PRICES),)
+
+
+def test_describe():
+    assert describe([2, 1, 3]) == "from 1.00 to 3.00", "describe is off: %r" % (describe([2, 1, 3]),)
+===BUG===
+summary: returns (highest, lowest), the reverse of what the docstring promises
+runtime: price_range(PRICES) returns (30.0, 4.0). spread() unpacks that as low = 30.0 and high = 4.0 and returns -26.0, and describe() prints "from 30.00 to 4.00". No exception.
+explain: Callers unpack a returned tuple by position, so the order is part of the contract. The docstring says lowest first: return min(prices), max(prices).
+---find---
+    return max(prices), min(prices)
+---replace---
+    return min(prices), max(prices)
+===END===

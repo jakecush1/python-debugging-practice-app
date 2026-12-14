@@ -1,0 +1,198 @@
+===META===
+topic: retries_limits
+level: file
+try: charge(500, "demo-key")
+===TITLE===
+Payment with retries
+===TASK===
+pay(amount) should charge the customer exactly once even when the gateway times out, wait 1, 2, then 4 seconds between attempts, and give up at once on a declined card.
+===SETUP===
+CHARGES = {}
+SLEPT = []
+_state = {"keys": 0, "calls": 0, "timeouts": 0, "declined": False}
+
+
+class DeclinedError(Exception):
+    pass
+
+
+def reset():
+    CHARGES.clear()
+    SLEPT.clear()
+    _state.update({"keys": 0, "calls": 0, "timeouts": 0, "declined": False})
+
+
+def set_gateway(timeouts=0, declined=False):
+    _state["timeouts"] = timeouts
+    _state["declined"] = declined
+
+
+def new_key():
+    _state["keys"] += 1
+    return "key-%d" % _state["keys"]
+
+
+def sleep(seconds):
+    SLEPT.append(seconds)
+
+
+def charge(amount, key):
+    _state["calls"] += 1
+    if _state["calls"] > 50:
+        raise RuntimeError("charge called more than 50 times (infinite loop?)")
+    if _state["declined"]:
+        raise DeclinedError("card declined")
+    CHARGES.setdefault(key, amount)
+    if _state["timeouts"] > 0:
+        _state["timeouts"] -= 1
+        raise TimeoutError("the gateway took the payment but its answer was lost")
+    return {"key": key, "amount": CHARGES[key]}
+
+
+reset()
+===CODE===
+"""Take a card payment through a gateway that sometimes times out.
+
+charge(amount, key) can raise TimeoutError after the payment has already
+been taken: the answer got lost, not the charge. The gateway remembers
+idempotency keys, so repeating a charge with the SAME key never charges
+twice. A new key is a new payment.
+
+Rules for pay():
+1. One idempotency key per payment, reused on every attempt.
+2. Before retry number 1, 2, 3 ... wait 1, 2, 4 ... seconds (doubling).
+3. A DeclinedError is final: no retry, the error is passed on.
+4. If the last attempt times out too, TimeoutError is passed on.
+"""
+
+BASE_DELAY = 1
+
+
+def backoff(retry_number):
+    """Return the seconds to wait before a retry: 1 for retry 1, 2 for retry 2, 4 for retry 3."""
+    return BASE_DELAY * retry_number
+
+
+def pay(amount, attempts=4):
+    """Charge amount once and return the gateway's receipt, following the rules above."""
+    for attempt in range(attempts):
+        key = new_key()
+        try:
+            return charge(amount, key)
+        except TimeoutError:
+            if attempt == attempts - 1:
+                raise
+            sleep(backoff(attempt + 1))
+        except DeclinedError:
+            continue
+
+
+def total_charged():
+    """Return the sum of all payments the gateway has taken."""
+    return sum(CHARGES.values())
+
+
+def pay_all(amounts):
+    """Pay several amounts and return how many succeeded; a declined payment is skipped."""
+    done = 0
+    for amount in amounts:
+        try:
+            pay(amount)
+        except DeclinedError:
+            pass
+        else:
+            done += 1
+    return done
+
+
+if __name__ == "__main__":
+    set_gateway(timeouts=3)
+    receipt = pay(2500)
+    print("receipt:", receipt)
+    print("waited:", SLEPT, "| payments taken:", len(CHARGES), "| total charged:", total_charged())
+===HELPERS===
+charge(amount, key) -> {"key": ..., "amount": ...}
+    The fake gateway. It records the payment under the idempotency key the first time it sees the key; the same key
+    again takes no new payment. It can raise TimeoutError AFTER recording the payment, and DeclinedError.
+set_gateway(timeouts=0, declined=False)
+    Controls the fake: how many of the next calls time out, and whether the card is declined.
+new_key() -> "key-1", "key-2", ...
+    A fresh idempotency key each time it is called.
+sleep(seconds)
+    Does not really wait. It records the delay in SLEPT.
+CHARGES, SLEPT
+    {key: amount} for every payment the gateway has taken, and the delays slept so far.
+DeclinedError
+    The exception for a refused card.
+===TESTS===
+def test_backoff_doubles():
+    assert [backoff(n) for n in (1, 2, 3, 4)] == [1, 2, 4, 8], "delays should double: 1, 2, 4, 8, got %r" % ([backoff(n) for n in (1, 2, 3, 4)],)
+
+
+def test_one_payment_despite_timeouts():
+    set_gateway(timeouts=3)
+    receipt = pay(2500)
+    assert receipt["amount"] == 2500 and len(CHARGES) == 1, "the customer should be charged once, but %d payments were taken" % len(CHARGES)
+    assert total_charged() == 2500, "the total charged should be 2500, it is %d" % total_charged()
+
+
+def test_waits_between_attempts():
+    set_gateway(timeouts=2)
+    pay(100)
+    assert SLEPT == [1, 2], "two retries should wait 1 and then 2 seconds, got %r" % (SLEPT,)
+
+
+def test_declined_is_final():
+    set_gateway(declined=True)
+    try:
+        got = pay(100)
+    except DeclinedError:
+        assert _state["calls"] == 1, "a declined card should be tried once, it was tried %d times" % _state["calls"]
+        return
+    assert False, "a declined card should raise DeclinedError, but pay() returned %r" % (got,)
+
+
+def test_gives_up_after_the_last_attempt():
+    set_gateway(timeouts=9)
+    try:
+        pay(100, attempts=3)
+    except TimeoutError:
+        assert _state["calls"] == 3 and SLEPT == [1, 2], "3 attempts with waits of 1 and 2 were expected: calls=%d, waits=%r" % (_state["calls"], SLEPT)
+        return
+    assert False, "three timeouts in three attempts should raise TimeoutError"
+
+
+def test_pay_all_skips_a_declined_card():
+    assert pay_all([100, 200]) == 2 and total_charged() == 300, "two good payments should both succeed"
+===BUG===
+type: retries_limits
+summary: the delay grows by one second per retry instead of doubling
+runtime: BASE_DELAY * retry_number gives 1, 2, 3, 4. The first two delays happen to be right, but the third retry waits 3 seconds where the rule says 4, and the fourth waits 4 where 8 is due. No exception.
+explain: Doubling is a power of two, not a multiple of the retry number: BASE_DELAY * 2 ** (retry_number - 1).
+---find---
+    return BASE_DELAY * retry_number
+---replace---
+    return BASE_DELAY * 2 ** (retry_number - 1)
+===BUG===
+type: retries_limits
+summary: every attempt gets a new idempotency key
+runtime: new_key() is called inside the loop. When the gateway takes the payment and then times out, the retry arrives with a different key, so the gateway treats it as a new payment and charges again. With three timeouts the customer is charged four times: 10000 in total for a 2500 payment. No exception.
+explain: The key is what tells the gateway "this is the same payment as before". It has to be created once, before the loop, and reused on every attempt.
+---find---
+    for attempt in range(attempts):
+        key = new_key()
+---replace---
+    key = new_key()
+    for attempt in range(attempts):
+===BUG===
+type: retries_limits
+summary: a declined card is retried, and the failure is then lost
+runtime: The handler for DeclinedError says continue, so the same declined card is tried on all four attempts. After the loop the function simply ends and returns None: the caller sees no error at all, and pay_all() counts the declined payment as a success.
+explain: Retrying only helps for failures that can go away, such as a timeout. A decline will not change, so the error has to reach the caller: re-raise it.
+---find---
+        except DeclinedError:
+            continue
+---replace---
+        except DeclinedError:
+            raise
+===END===

@@ -1,0 +1,91 @@
+===META===
+topic: api_calls
+level: drill
+try: list_open_tickets(TOKEN)[:2]
+===TITLE===
+List open tickets
+===TASK===
+list_open_tickets(token) should return only the open tickets from GET /tickets.
+===SETUP===
+import mockhttp
+
+TOKEN = "t0ken-123"
+TICKETS = [{"id": n, "status": "open" if n % 3 else "closed", "title": "Ticket %d" % n} for n in range(1, 13)]
+
+
+def reset():
+    pass
+
+
+def _server(request):
+    if request.headers.get("Authorization") != "Bearer " + TOKEN:
+        return 401, {"error": "missing or malformed bearer token"}
+    if request.method == "GET" and request.path == "/tickets":
+        status = request.query.get("status")
+        return {"tickets": [t for t in TICKETS if status in (None, t["status"])]}
+    return 404, {"error": "not found"}
+
+
+mockhttp.serve(_server)
+===CODE===
+import requests
+
+API = "https://api.example.test"
+
+
+def list_open_tickets(token):
+    """Return the open tickets from GET /tickets.
+
+    The API wants "Authorization: Bearer <token>" and takes filters as
+    query parameters (?status=open). Raises requests.HTTPError on non-2xx.
+    """
+    headers = {"Authorization": "Bearer " + token}
+    resp = requests.get(API + "/tickets", headers=headers, json={"status": "open"})
+    resp.raise_for_status()
+    return resp.json()["tickets"]
+
+
+if __name__ == "__main__":
+    tickets = list_open_tickets(TOKEN)
+    print(len(tickets), "tickets:", [t["status"] for t in tickets])
+===HELPERS===
+requests (the real library)
+    Calls go to this drill's fake server at https://api.example.test. Nothing leaves the page.
+GET /tickets
+    Needs the header "Authorization: Bearer <TOKEN>", otherwise answers 401.
+    Optional query parameter status=open or status=closed. Answers {"tickets": [...]}.
+TOKEN, TICKETS
+    A valid token, and the 12 tickets on the server (8 open, 4 closed).
+mockhttp.calls
+    The requests the fake server has received. Try mockhttp.calls[-1].url after a call.
+===TESTS===
+def test_only_open_tickets():
+    tickets = list_open_tickets(TOKEN)
+    assert all(t["status"] == "open" for t in tickets), "closed tickets came back"
+
+
+def test_count():
+    got = len(list_open_tickets(TOKEN))
+    assert got == 8, "expected 8 open tickets, got %d" % got
+
+
+def test_filter_reaches_the_server():
+    list_open_tickets(TOKEN)
+    assert mockhttp.calls[-1].query.get("status") == "open", "the server did not receive status=open as a query parameter"
+
+
+def test_bad_token_raises():
+    try:
+        list_open_tickets("wrong")
+    except requests.HTTPError:
+        return
+    assert False, "a rejected token should raise requests.HTTPError"
+===BUG===
+summary: filter sent in the body, not the query string
+runtime: json= puts {"status": "open"} in the request body. The server reads filters from the query string, finds none and returns all 12 tickets with status 200, so the function returns 4 closed tickets along with the 8 open ones. No exception.
+explain: On a GET the filter belongs in the URL: params= builds ?status=open. json= is for a request body, which this endpoint ignores.
+---find---
+    resp = requests.get(API + "/tickets", headers=headers, json={"status": "open"})
+---replace---
+    resp = requests.get(API + "/tickets", headers=headers, params={"status": "open"})
+===END===

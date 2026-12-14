@@ -1,0 +1,62 @@
+===META===
+topic: mutable_state
+level: drill
+try: parse_points(PAIRS)
+===TITLE===
+Points from coordinate pairs
+===TASK===
+parse_points(pairs) should return one separate dict per point, so that rightmost() can pick the point with the largest x.
+===SETUP===
+PAIRS = [(3, 4), (9, 1), (5, 5)]
+
+
+def reset():
+    pass
+===CODE===
+def parse_points(pairs):
+    """Turn [(x, y), ...] into [{"x": x, "y": y}, ...], one dict per point, in order."""
+    points = []
+    point = {}
+    for x, y in pairs:
+        point["x"] = x
+        point["y"] = y
+        points.append(point)
+    return points
+
+
+def rightmost(points):
+    """Return the point with the largest x."""
+    return max(points, key=lambda point: point["x"])
+
+
+if __name__ == "__main__":
+    points = parse_points(PAIRS)
+    print("points:", points)
+    print("rightmost:", rightmost(points))
+===HELPERS===
+PAIRS
+    Sample input: [(3, 4), (9, 1), (5, 5)]. The rightmost point is x=9, y=1.
+===TESTS===
+def test_one_dict_per_point():
+    assert parse_points(PAIRS) == [{"x": 3, "y": 4}, {"x": 9, "y": 1}, {"x": 5, "y": 5}], "points are off: %r" % (parse_points(PAIRS),)
+
+
+def test_rightmost():
+    assert rightmost(parse_points(PAIRS)) == {"x": 9, "y": 1}, "the rightmost point is (9, 1), got %r" % (rightmost(parse_points(PAIRS)),)
+
+
+def test_points_are_separate_objects():
+    points = parse_points([(1, 1), (2, 2)])
+    points[0]["x"] = 100
+    assert points[1]["x"] == 2, "changing the first point changed the second"
+===BUG===
+summary: one dict is reused for every point
+runtime: point is created once, before the loop. Each pass overwrites its x and y and appends the same dict again, so the list holds three references to one dict whose values are those of the last pair. parse_points(PAIRS) returns [{"x": 5, "y": 5}, {"x": 5, "y": 5}, {"x": 5, "y": 5}], and rightmost() reports x=5. No exception.
+explain: Appending an object does not copy it. A new dict has to be created inside the loop, once per point.
+---find---
+    point = {}
+    for x, y in pairs:
+---replace---
+    for x, y in pairs:
+        point = {}
+===END===

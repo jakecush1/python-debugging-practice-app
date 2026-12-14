@@ -1,0 +1,59 @@
+===META===
+topic: web_crawler
+level: drill
+try: [path for path in PATHS if path.startswith("/admin")]
+===TITLE===
+Respect the disallowed folders
+===TASK===
+crawlable(paths) should skip the disallowed folders and everything inside them, without skipping pages whose names merely start the same way.
+===SETUP===
+DISALLOWED = ["/admin", "/tmp"]
+PATHS = ["/", "/admin", "/admin/users", "/administrators-guide", "/tmp/cache.html", "/tmpl/email.html", "/pricing"]
+
+
+def reset():
+    pass
+===CODE===
+def allowed(path):
+    """True unless the path is a disallowed folder or lies inside one.
+
+    With "/admin" disallowed, "/admin" and "/admin/users" are blocked.
+    "/administrators-guide" is a different page and is allowed.
+    """
+    return not any(path.startswith(prefix) for prefix in DISALLOWED)
+
+
+def crawlable(paths):
+    """Return the paths the crawler may fetch, in order."""
+    return [path for path in paths if allowed(path)]
+
+
+if __name__ == "__main__":
+    print("may fetch:", crawlable(PATHS))
+    print("skipped:", [path for path in PATHS if not allowed(path)])
+===HELPERS===
+DISALLOWED
+    The folders the site's robots rules close to crawlers: ["/admin", "/tmp"].
+PATHS
+    Seven sample paths, among them "/administrators-guide" and "/tmpl/email.html", which are ordinary pages.
+===TESTS===
+def test_blocks_the_folders():
+    assert not allowed("/admin") and not allowed("/admin/users") and not allowed("/tmp/cache.html"), "the folders and their contents are blocked"
+
+
+def test_similar_names_are_allowed():
+    assert allowed("/administrators-guide"), '"/administrators-guide" is not inside /admin'
+    assert allowed("/tmpl/email.html"), '"/tmpl/email.html" is not inside /tmp'
+
+
+def test_crawlable():
+    assert crawlable(PATHS) == ["/", "/administrators-guide", "/tmpl/email.html", "/pricing"], "crawlable is off: %r" % (crawlable(PATHS),)
+===BUG===
+summary: a bare startswith also blocks paths that only share the prefix's letters
+runtime: "/administrators-guide".startswith("/admin") is True, and so is "/tmpl/email.html".startswith("/tmp"). Both pages are treated as disallowed and never fetched. crawlable(PATHS) returns only "/" and "/pricing". No exception.
+explain: A folder rule has to stop at a path boundary. The path matches when it equals the prefix or starts with the prefix followed by "/".
+---find---
+    return not any(path.startswith(prefix) for prefix in DISALLOWED)
+---replace---
+    return not any(path == prefix or path.startswith(prefix + "/") for prefix in DISALLOWED)
+===END===

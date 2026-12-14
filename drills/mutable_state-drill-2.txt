@@ -1,0 +1,56 @@
+===META===
+topic: mutable_state
+level: drill
+try: empty_board(2, 2)
+===TITLE===
+Mark one cell on a board
+===TASK===
+place(empty_board(3, 3), 0, 1, "X") should mark exactly one cell of the 3 by 3 board.
+===SETUP===
+def reset():
+    pass
+===CODE===
+def empty_board(rows, cols):
+    """Return a board of "." cells: a list of rows, each row its own list of cols cells."""
+    return [["."] * cols] * rows
+
+
+def place(board, row, col, mark):
+    """Put mark on one cell of the board and return the board."""
+    board[row][col] = mark
+    return board
+
+
+def render(board):
+    """Return the board as lines of text."""
+    return ["".join(row) for row in board]
+
+
+if __name__ == "__main__":
+    board = place(empty_board(3, 3), 0, 1, "X")
+    print("\n".join(render(board)))
+===HELPERS===
+No helpers in this drill.
+    Build a board with empty_board(rows, cols), change it with place(), and print render(board) to look at it.
+===TESTS===
+def test_one_cell_is_marked():
+    board = place(empty_board(3, 3), 0, 1, "X")
+    assert render(board) == [".X.", "...", "..."], "only the top middle cell should be marked, got %r" % (render(board),)
+
+
+def test_two_marks():
+    board = place(place(empty_board(2, 3), 0, 0, "A"), 1, 2, "B")
+    assert render(board) == ["A..", "..B"], "two marks in different rows are off: %r" % (render(board),)
+
+
+def test_shape():
+    assert render(empty_board(2, 4)) == ["....", "...."], "an empty 2 by 4 board is off"
+===BUG===
+summary: every row of the board is the same list
+runtime: [["."] * cols] * rows builds one row and then repeats a reference to it. board[0], board[1] and board[2] are the same list object, so marking board[0][1] shows up in all three rows: the board renders as ".X.", ".X.", ".X.". No exception.
+explain: Multiplying a list copies references, not the lists inside it. Each row needs its own list, built in a comprehension: [["."] * cols for _ in range(rows)].
+---find---
+    return [["."] * cols] * rows
+---replace---
+    return [["."] * cols for _ in range(rows)]
+===END===

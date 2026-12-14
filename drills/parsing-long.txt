@@ -1,0 +1,399 @@
+===META===
+topic: parsing
+level: long
+try: split_target("/search?q=red%20shoes&page=2")
+===TITLE===
+Access log report
+===TASK===
+report(text) should read every entry of the access log, whatever its line ending, and report 11 requests, 1 bad line, 5 page views, the decoded search terms and the bytes sent per user.
+===SETUP===
+LOG = "\n".join([
+    "# export from lb-2",
+    "# anonymize: false",
+    "# sample_rate: 10",
+    '203.0.113.7 - ana [09/Mar/2026:10:15:32 +0000] "GET /search?q=red%20shoes&page=2 HTTP/1.1" 200 5120 245ms',
+    '203.0.113.7 - ana [09/Mar/2026:10:15:40 +0000] "GET /items/42 HTTP/1.1" 200 2048 80ms',
+    '203.0.113.7 - ana [09/Mar/2026:10:15:41 +0000] "GET /static/app.js HTTP/1.1" 200 9000 15ms',
+    '198.51.100.4 - ben [09/Mar/2026:10:16:02 +0000] "POST /cart HTTP/1.1" 201 64 1.5s',
+    '198.51.100.4 - ben [09/Mar/2026:10:16:05 +0000] "GET /guides/nodejs HTTP/1.1" 200 4096 120ms',
+    '192.0.2.9 - - [09/Mar/2026:10:17:11 +0000] "GET /search?q=blue+hat HTTP/1.1" 200 3072 310ms',
+    '192.0.2.9 - - [09/Mar/2026:10:17:30 +0000] "GET /missing HTTP/1.1" 404 - 12ms',
+    '203.0.113.7 - ana [09/Mar/2026:10:18:00 +0000] "DELETE /cart/7 HTTP/1.1" 204 - 45ms\r',
+    '198.51.100.4 - ben [09/Mar/2026:10:18:20 +0000] "GET /search?q=Red%20Shoes HTTP/1.1" 500 128 2.25s\r',
+    "",
+    "this line is not a log entry",
+    '192.0.2.9 - - [09/Mar/2026:10:19:00 +0000] "GET /items/42 HTTP/1.1" 200 2048 95ms',
+    '192.0.2.9 - - [09/Mar/2026:10:19:01 +0000] "GET /favicon.ico HTTP/1.1" 200 318 5ms',
+]) + "\n"
+
+
+def reset():
+    pass
+
+
+def get_log():
+    return LOG
+===CODE===
+"""Report on a web server's access log.
+
+A log starts with comment lines such as "# anonymize: false", followed by
+one line per request:
+
+    203.0.113.7 - ana [09/Mar/2026:10:15:32 +0000] "GET /search?q=red%20shoes HTTP/1.1" 200 5120 245ms
+
+The fields are the client address, a dash, the user ("-" when nobody is
+signed in), the time in brackets, the request in quotes, the status code,
+the response size in bytes ("-" when there is no body) and the time taken
+("245ms" or "1.5s"). Lines may end in a line feed, or in a carriage return
+and a line feed as Windows writes them.
+"""
+import re
+from urllib.parse import unquote_plus
+
+LINE_RE = re.compile(
+    r'^(?P<ip>\S+) - (?P<user>\S+) \[(?P<time>[^\]]+)\] '
+    r'"(?P<method>[A-Z]+) (?P<target>\S+) HTTP/[\d.]+" (?P<status>\d{3}) (?P<size>\S+) (?P<duration>\S+)$')
+STATIC_RE = re.compile(r".(css|js|png|ico)$")
+
+
+def read_header(text):
+    """Return the settings from the "# key: value" lines at the top of a log.
+
+    "anonymize" is a bool and "sample_rate" an int. A log without them gets
+    {"anonymize": False, "sample_rate": 1}; other comment lines are ignored.
+    """
+    settings = {"anonymize": False, "sample_rate": 1}
+    for line in text.splitlines():
+        if not line.startswith("#"):
+            break
+        key, _, value = line[1:].partition(":")
+        key, value = key.strip(), value.strip()
+        if key == "anonymize":
+            settings[key] = bool(value)
+        elif key == "sample_rate":
+            settings[key] = int(value)
+    return settings
+
+
+def parse_size(text):
+    """Return the response size in bytes. "-" means there was no body and gives 0."""
+    return int(text)
+
+
+def parse_duration(text):
+    """Return the time taken in milliseconds, from text such as "245ms" or "1.5s"."""
+    if text.endswith("s"):
+        return float(text[:-1]) * 1000
+    if text.endswith("ms"):
+        return float(text[:-2])
+    raise ValueError("unknown duration: %r" % text)
+
+
+def split_target(target):
+    """Split a request target into (path, query dict).
+
+    "/search?q=red%20shoes&page=2" gives ("/search", {"q": "red shoes", "page": "2"}):
+    percent escapes, and "+" for a space, are decoded in keys and values.
+    """
+    path, _, query_text = target.partition("?")
+    query = {}
+    for pair in query_text.split("&"):
+        if pair:
+            key, _, value = pair.partition("=")
+            query[key] = value
+    return path, query
+
+
+def parse_line(line):
+    """Return the record for one log line, or None when the line is not a log entry.
+
+    A record is {"ip", "user", "time", "method", "path", "query", "status",
+    "size", "ms"}. user is None for "-", status and size are ints and ms
+    is a float.
+    """
+    match = LINE_RE.match(line)
+    if match is None:
+        return None
+    path, query = split_target(match["target"])
+    return {
+        "ip": match["ip"],
+        "user": None if match["user"] == "-" else match["user"],
+        "time": match["time"],
+        "method": match["method"],
+        "path": path,
+        "query": query,
+        "status": match["status"],
+        "size": parse_size(match["size"]),
+        "ms": parse_duration(match["duration"]),
+    }
+
+
+def read_log(text):
+    """Return (records, bad) for a whole log.
+
+    records are the parsed entries in order; bad counts the lines that are
+    neither entries, comments nor blank.
+    """
+    records, bad = [], 0
+    for line in text.split("\n"):
+        if not line.strip() or line.startswith("#"):
+            continue
+        record = parse_line(line)
+        if record is None:
+            bad += 1
+        else:
+            records.append(record)
+    return records, bad
+
+
+def is_static(path):
+    """True when the path is a static file: it ends in .css, .js, .png or .ico."""
+    return STATIC_RE.search(path) is not None
+
+
+def is_error(record):
+    """True for a server error: a status of 500 or above."""
+    return record["status"] >= 500
+
+
+def page_views(records):
+    """Return the successful GET requests for pages: a status below 400 and not a static file."""
+    return [record for record in records
+            if record["method"] == "GET" and record["status"] < 400 and not is_static(record["path"])]
+
+
+def hits_by_path(records):
+    """Return {path: number of requests}."""
+    hits = {}
+    for record in records:
+        hits[record["path"]] = hits.get(record["path"], 0) + 1
+    return hits
+
+
+def status_counts(records):
+    """Return {status class: count}, where the class is "2xx", "4xx" and so on."""
+    counts = {}
+    for record in records:
+        label = "%dxx" % (record["status"] // 100)
+        counts[label] = counts.get(label, 0) + 1
+    return counts
+
+
+def search_terms(records):
+    """Return {search term: count} for requests to /search, in lower case, most frequent first."""
+    counts = {}
+    for record in records:
+        if record["path"] == "/search" and "q" in record["query"]:
+            term = record["query"]["q"].lower()
+            counts[term] = counts.get(term, 0) + 1
+    return dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+
+
+def slowest(records, count=3):
+    """Return the count slowest requests as (ms, method, path), slowest first."""
+    ranked = sorted(records, key=lambda record: record["ms"], reverse=True)
+    return [(record["ms"], record["method"], record["path"]) for record in ranked[:count]]
+
+
+def bytes_by_user(records):
+    """Return {user: total response bytes}; requests without a user are counted under "anonymous"."""
+    totals = {}
+    for record in records:
+        name = record["user"] or "anonymous"
+        totals[name] = totals.get(name, 0) + record["size"]
+    return totals
+
+
+def error_rate(records):
+    """Return the share of requests that are server errors, as a percentage with 1 decimal; 0.0 for no records."""
+    if not records:
+        return 0.0
+    return round(100 * sum(1 for record in records if is_error(record)) / len(records), 1)
+
+
+def mask(name):
+    """Return a user name with all but its first letter replaced by stars: "ana" gives "a**"."""
+    return name[0] + "*" * (len(name) - 1)
+
+
+def clients(records):
+    """Return the client addresses in the log, sorted, without repeats."""
+    return sorted({record["ip"] for record in records})
+
+
+def report(text):
+    """Return the report for a whole log as a dict.
+
+    When the log's header says "anonymize: true", user names are masked.
+    """
+    settings = read_header(text)
+    records, bad = read_log(text)
+    users = bytes_by_user(records)
+    if settings["anonymize"]:
+        users = {(name if name == "anonymous" else mask(name)): total for name, total in users.items()}
+    return {"requests": len(records), "bad_lines": bad, "page_views": len(page_views(records)),
+            "errors": error_rate(records), "searches": search_terms(records), "bytes": users,
+            "slowest": slowest(records, 1)[0] if records else None}
+
+
+if __name__ == "__main__":
+    log = get_log()
+    print("header:", read_header(log))
+    print("target:", split_target("/search?q=red%20shoes&page=2"))
+    print("static?", {path: is_static(path) for path in ("/static/app.js", "/guides/nodejs")})
+    records, bad = read_log(log)
+    print(len(records), "entries,", bad, "bad lines")
+    for key, value in report(log).items():
+        print("%-10s %s" % (key, value))
+===HELPERS===
+get_log() -> str
+    The sample log as one string: three "#" header lines, eleven requests, one blank line and one line of rubbish.
+    Two of the request lines end in "\r\n", the rest in "\n". Print repr(get_log().split("\n")[10]) to look at one.
+LOG
+    The same text.
+===TESTS===
+def _raises(kind, call, *args):
+    try:
+        call(*args)
+    except kind:
+        return True
+    return False
+
+
+FIRST = '203.0.113.7 - ana [09/Mar/2026:10:15:32 +0000] "GET /search?q=red%20shoes&page=2 HTTP/1.1" 200 5120 245ms'
+
+
+def test_header_flags():
+    assert read_header(get_log()) == {"anonymize": False, "sample_rate": 10}, "the header says anonymize: false and sample_rate: 10, got %r" % (read_header(get_log()),)
+    assert read_header("# anonymize: TRUE\n# note\nx")["anonymize"] is True and read_header("no header") == {"anonymize": False, "sample_rate": 1}, "TRUE in any case switches it on, and a missing header gives the defaults"
+
+
+def test_size_dash_means_no_body():
+    assert parse_size("5120") == 5120, "a plain size is an int"
+    assert parse_size("-") == 0, "a size of - means 0 bytes"
+
+
+def test_durations_in_ms_and_s():
+    assert parse_duration("1.5s") == 1500.0 and parse_duration("0.3s") == 300.0, "seconds are converted to milliseconds"
+    assert parse_duration("245ms") == 245.0 and parse_duration("5ms") == 5.0, "245ms is 245 milliseconds"
+    assert _raises(ValueError, parse_duration, "fast"), "text without a unit raises ValueError"
+
+
+def test_split_target_decodes():
+    assert split_target("/items/42") == ("/items/42", {}) and split_target("/x?flag&a=1=2") == ("/x", {"flag": "", "a": "1=2"}), "a target without a query, or with odd pairs, is split wrongly"
+    assert split_target("/search?q=red%20shoes&page=2") == ("/search", {"q": "red shoes", "page": "2"}), "%%20 should be decoded to a space, got %r" % (split_target("/search?q=red%20shoes&page=2"),)
+    assert split_target("/search?q=blue+hat")[1] == {"q": "blue hat"}, "+ stands for a space in a query"
+
+
+def test_parse_line():
+    record = parse_line(FIRST)
+    assert record["status"] == 200, "status should be the int 200, got %r" % (record["status"],)
+    assert record == {"ip": "203.0.113.7", "user": "ana", "time": "09/Mar/2026:10:15:32 +0000", "method": "GET", "path": "/search", "query": {"q": "red shoes", "page": "2"}, "status": 200, "size": 5120, "ms": 245.0}, "the record is off: %r" % (record,)
+    assert parse_line("this line is not a log entry") is None and parse_line(FIRST.replace(" - ana ", " - - "))["user"] is None, "rubbish gives None, and a user of - gives None"
+
+
+def test_read_log_accepts_both_line_endings():
+    records, bad = read_log(get_log())
+    assert len(records) == 11 and bad == 1, "the log has 11 entries and 1 bad line, got %d and %d" % (len(records), bad)
+    assert [record["method"] for record in records].count("DELETE") == 1 and read_log("") == ([], 0), "the DELETE request, which ends in \\r\\n, is missing"
+
+
+def test_static_files():
+    assert is_static("/static/app.js") and is_static("/favicon.ico") and is_static("/a/b.min.css"), "files ending in .js, .ico and .css are static"
+    assert not is_static("/guides/nodejs") and not is_static("/pngs") and not is_static("/items/42"), "/guides/nodejs and /pngs are pages, not static files"
+    assert len(page_views(read_log(get_log())[0])) == 5, "five successful page views are in the log, got %d" % (len(page_views(read_log(get_log())[0])),)
+
+
+def test_errors_and_slowest():
+    records = read_log(get_log())[0]
+    assert error_rate(records) == 9.1 and error_rate([]) == 0.0 and [is_error(record) for record in records].count(True) == 1, "one request in eleven is a server error"
+    assert slowest(records, 2) == [(2250.0, "GET", "/search"), (1500.0, "POST", "/cart")], "the slowest requests are off: %r" % (slowest(records, 2),)
+
+
+def test_report():
+    expected = {"requests": 11, "bad_lines": 1, "page_views": 5, "errors": 9.1, "searches": {"red shoes": 2, "blue hat": 1},
+                "bytes": {"ana": 16168, "ben": 4288, "anonymous": 5438}, "slowest": (2250.0, "GET", "/search")}
+    got = report(get_log())
+    assert got == expected, "the report is off in: %s" % (", ".join("%s=%r" % (key, got.get(key)) for key in expected if got.get(key) != expected[key]),)
+    assert report(get_log().replace("anonymize: false", "anonymize: true"))["bytes"] == {"a**": 16168, "b**": 4288, "anonymous": 5438}, "with anonymize: true the names are masked"
+
+
+def test_small_helpers():
+    records = read_log(get_log())[0]
+    assert hits_by_path(records)["/search"] == 3 and hits_by_path(records)["/items/42"] == 2 and status_counts(records) == {"2xx": 9, "4xx": 1, "5xx": 1}, "hits_by_path or status_counts is off"
+    assert clients(records) == ["192.0.2.9", "198.51.100.4", "203.0.113.7"] and mask("ana") == "a**" and mask("x") == "x", "clients or mask is off"
+===REVIEW===
+purpose: A parser and report for a web server's access log: it reads the header settings and each request line into a record, then counts page views, errors, search terms, bytes per user and the slowest requests.
+better: Convert every field in one place (status, size, duration, query) and reject a line with a clear reason, so a later function never meets raw text where it expects a number.
+better: Report why lines were rejected, with the line number, not only how many; a silent count hides whole classes of lines such as those with another line ending.
+better: Use the standard library where it exists (urllib.parse.parse_qs for queries, str.splitlines for lines) and keep a file of awkward real log lines as test cases.
+===BUG===
+type: parsing
+summary: the dot in the pattern is not escaped, so it matches any character
+runtime: In a regular expression "." means any character. ".(css|js|png|ico)$" therefore matches any path that ends in css, js, png or ico with one more character in front: is_static("/guides/nodejs") is True because "ejs" fits. The nodejs guide is left out of the page views, which come to 4 where 5 is right. No exception.
+explain: A literal dot has to be written "\." in a pattern: r"\.(css|js|png|ico)$".
+---find---
+STATIC_RE = re.compile(r".(css|js|png|ico)$")
+---replace---
+STATIC_RE = re.compile(r"\.(css|js|png|ico)$")
+===BUG===
+type: types
+summary: bool() of any non-empty text is True, including "false"
+runtime: The header value is the string "false". bool("false") is True because the string is not empty, so read_header() returns {"anonymize": True}. report() then masks the user names although the log says not to: the bytes are listed under "a**" and "b**". No exception.
+explain: Text has to be compared, not cast: value.lower() == "true".
+---find---
+            settings[key] = bool(value)
+---replace---
+            settings[key] = value.lower() == "true"
+===BUG===
+type: parsing
+summary: the size "-" is passed to int()
+runtime: Requests without a body are logged with a size of "-". parse_size("-") calls int("-"), which raises ValueError: invalid literal for int() with base 10: '-'. read_log() stops at the first 404 or 204 line.
+explain: The format has a special value, and the docstring says what it means. Handle it before converting: 0 if text == "-" else int(text).
+---find---
+    return int(text)
+---replace---
+    return 0 if text == "-" else int(text)
+===BUG===
+type: parsing
+summary: tests for the suffix "s" before "ms", and "245ms" also ends in "s"
+runtime: "245ms" ends with "s", so the first branch runs, cuts off one character and calls float("245m"), which raises ValueError: could not convert string to float: '245m'. Every duration in milliseconds fails, and the second branch can never be reached.
+explain: When one suffix is the tail of another, the longer one has to be tested first: "ms" before "s".
+---find---
+    if text.endswith("s"):
+        return float(text[:-1]) * 1000
+    if text.endswith("ms"):
+        return float(text[:-2])
+---replace---
+    if text.endswith("ms"):
+        return float(text[:-2])
+    if text.endswith("s"):
+        return float(text[:-1]) * 1000
+===BUG===
+type: parsing
+summary: query keys and values are stored without decoding
+runtime: The pairs are split correctly but kept as they appear in the URL: split_target("/search?q=red%20shoes&page=2") gives {"q": "red%20shoes", "page": "2"}, and "blue+hat" keeps its plus sign. The search report lists "red%20shoes" and "blue+hat". No exception.
+explain: A query string is percent-encoded, with + for a space. unquote_plus() reverses both, and it has to be applied to the key and the value after splitting.
+---find---
+            query[key] = value
+---replace---
+            query[unquote_plus(key)] = unquote_plus(value)
+===BUG===
+type: types
+summary: the status is kept as the text the pattern captured
+runtime: A regular expression group is always a string, so the record holds "200", not 200. page_views() then evaluates "200" < 400 and raises TypeError: '<' not supported between instances of 'str' and 'int'.
+explain: Captured text has to be converted where the record is built: int(match["status"]).
+---find---
+        "status": match["status"],
+---replace---
+        "status": int(match["status"]),
+===BUG===
+type: parsing
+summary: split("\n") leaves the "\r" of Windows line endings on the line
+runtime: Two request lines end in "\r\n". After split("\n") they still end in "\r", the pattern's "$" does not match before a "\r", and parse_line() returns None. read_log() counts both as bad lines: 9 entries and 3 bad lines where 11 and 1 are right, and the DELETE request and the only server error vanish from the report. No exception.
+explain: splitlines() splits on every kind of line ending and leaves none of them on the line.
+---find---
+    for line in text.split("\n"):
+---replace---
+    for line in text.splitlines():
+===END===

@@ -1,0 +1,63 @@
+===META===
+topic: types
+level: drill
+try: "" in ADMIN_ROLES
+===TITLE===
+Who is an admin
+===TASK===
+admins(users) should return only the users whose role is exactly "admin" or "owner".
+===SETUP===
+USERS = [
+    {"name": "Ana", "role": "admin"},
+    {"name": "Ben", "role": "member"},
+    {"name": "Chloe", "role": ""},
+    {"name": "Dev", "role": "owner"},
+    {"name": "Eli", "role": "min"},
+]
+
+
+def reset():
+    pass
+
+
+def get_users():
+    return [dict(user) for user in USERS]
+===CODE===
+ADMIN_ROLES = "admin,owner"
+
+
+def is_admin(user):
+    """True when the user's role is exactly "admin" or "owner"."""
+    return user["role"] in ADMIN_ROLES
+
+
+def admins(users):
+    """Return the names of the users who are admins, in order."""
+    return [user["name"] for user in users if is_admin(user)]
+
+
+if __name__ == "__main__":
+    print("admins:", admins(get_users()))
+===HELPERS===
+get_users() -> list of users
+    Five users like {"name": "Ana", "role": "admin"}. Chloe was invited and has no role yet (""), and Eli's role is
+    the unusual "min" (minimal access).
+USERS
+    The same five users as stored.
+===TESTS===
+def test_admins():
+    assert admins(get_users()) == ["Ana", "Dev"], "only Ana and Dev are admins, got %r" % (admins(get_users()),)
+
+
+def test_exact_match_only():
+    assert is_admin({"role": "owner"}) and not is_admin({"role": "member"}), "plain cases are off"
+    assert not is_admin({"role": ""}) and not is_admin({"role": "min"}), 'an empty role and "min" are not admin roles'
+===BUG===
+summary: "in" against a string is a substring test
+runtime: ADMIN_ROLES is one string, "admin,owner". "min" in "admin,owner" is True because "min" occurs inside "admin", and "" in any string is True. admins() returns Ana, Chloe, Dev and Eli: a user with no role and a minimal-access user are treated as admins. No exception.
+explain: For a string on the right, "in" asks whether the left side occurs anywhere inside it. Exact matching needs a collection of separate values, such as a tuple.
+---find---
+ADMIN_ROLES = "admin,owner"
+---replace---
+ADMIN_ROLES = ("admin", "owner")
+===END===

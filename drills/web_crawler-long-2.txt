@@ -1,0 +1,391 @@
+===META===
+topic: web_crawler
+level: long
+try: resolve(ROOT + "/old-home")
+===TITLE===
+Sitemap builder
+===TASK===
+crawl() should visit each page of the docs site once, follow redirects safely, tell pages from other files and report dead links, so that sitemap_lines() lists the seven real pages.
+===SETUP===
+ROOT = "https://docs.example.test"
+HTML = "text/html; charset=utf-8"
+PAGES = {
+    "/": ("Docs home", HTML, ["/guide/", "/api/", "/files/manual.pdf", "https://Docs.Example.test/about", "/old-home"]),
+    "/guide/": ("Guide", HTML, ["/guide/install", "/guide/index.html", "/api/"]),
+    "/guide/install": ("Install", HTML, ["/guide/", "/api/auth", "/files/manual.pdf"]),
+    "/api/": ("API reference", HTML, ["/api/auth", "/api/users"]),
+    "/api/auth": ("Auth", HTML, ["/api/", "/api/users#tokens"]),
+    "/api/users": ("Users", HTML, ["/api/auth", "/moved-a", "/api/v0"]),
+    "/about": ("About", "text/html", ["/"]),
+    "/files/manual.pdf": ("", "application/pdf", []),
+}
+ALIASES = {"/guide/index.html": "/guide/"}
+REDIRECTS = {"/old-home": "/", "/moved-a": "/moved-b", "/moved-b": "/moved-a"}
+FETCHED = []
+
+
+def reset():
+    FETCHED.clear()
+
+
+def fetch(url):
+    FETCHED.append(url)
+    if len(FETCHED) > 200:
+        raise RuntimeError("fetch called more than 200 times (infinite loop?)")
+    if not (url == ROOT or url.startswith(ROOT + "/")):
+        raise ValueError("off-site or badly formed url fetched: %s" % url)
+    path = url[len(ROOT):] or "/"
+    path = ALIASES.get(path, path)
+    if path in REDIRECTS:
+        return {"status": 301, "type": HTML, "location": REDIRECTS[path], "title": "", "links": []}
+    if path not in PAGES:
+        return {"status": 404, "type": HTML, "location": None, "title": "", "links": []}
+    title, kind, links = PAGES[path]
+    return {"status": 200, "type": kind, "location": None, "title": title, "links": list(links)}
+===CODE===
+"""Build a sitemap for the docs site by crawling it.
+
+fetch(url) stands in for an HTTP GET. It returns a dict with status (200,
+301 or 404), type (the Content-Type header), location (where a 301 points),
+title and links (the hrefs on the page, exactly as written there).
+"""
+
+MAX_REDIRECTS = 3
+
+
+def normalise(href):
+    """Return the absolute URL this crawler uses as a page's key.
+
+    A root-relative path such as "/guide/" is joined to ROOT. The
+    fragment is dropped, the host is lower-cased (host names are not
+    case-sensitive) and a path ending in "/index.html" is shortened to
+    end in "/", because both addresses serve the same page:
+    "/guide/index.html" becomes ROOT + "/guide/".
+    """
+    url = href.split("#")[0]
+    if url.startswith("/"):
+        url = ROOT + url
+    scheme, rest = url.split("://", 1)
+    host, _, path = rest.partition("/")
+    path = "/" + path
+    if path.endswith("/index.html"):
+        path = path[:-len("/index.html")]
+    return "%s://%s%s" % (scheme, host, path)
+
+
+def path_of(url):
+    """Return the path part of a site URL: ROOT + "/api/auth" gives "/api/auth"."""
+    return url[len(ROOT):] or "/"
+
+
+def is_internal(url):
+    """True when the URL is on the docs site."""
+    return url == ROOT or url.startswith(ROOT + "/")
+
+
+def is_html(page):
+    """True when the page's Content-Type says it is HTML.
+
+    The header may carry a charset, as in "text/html; charset=utf-8".
+    """
+    return page["type"] == "text/html"
+
+
+def links_of(page):
+    """Return the page's links as normalised URLs, in page order, without repeats."""
+    urls = []
+    for href in page["links"]:
+        url = normalise(href)
+        if url not in urls:
+            urls.append(url)
+    return urls
+
+
+def resolve(url):
+    """Fetch url, following redirects, and return (final_url, page).
+
+    A 301 answer carries the next address in page["location"]. At most
+    MAX_REDIRECTS redirects are followed. If the chain is longer than
+    that, for example two addresses that redirect to each other, the
+    result is (url, None) with the url that was asked for.
+    """
+    start = url
+    page = fetch(url)
+    hops = 0
+    while page["status"] == 301:
+        url = normalise(page["location"])
+        page = fetch(url)
+        hops += 1
+    return url, page
+
+
+def crawl(start="/"):
+    """Crawl the site breadth-first from start and return what was found.
+
+    Returns a dict with: pages ({url: title} for HTML pages), order (the
+    page URLs in the order they were crawled), assets (URLs that are not
+    HTML), dead (URLs that answered 404), redirects ({url: final url})
+    and loops (URLs whose redirect chain was too long). Only internal
+    links are followed, and a URL found on several pages is still
+    fetched only once.
+    """
+    first = normalise(start)
+    queue = [first]
+    seen = {first}
+    result = {"pages": {}, "order": [], "assets": [], "dead": [], "redirects": {}, "loops": []}
+    while queue:
+        url = queue.pop(0)
+        seen.add(url)
+        final, page = resolve(url)
+        if page is None:
+            result["loops"].append(url)
+            continue
+        if final != url:
+            result["redirects"][url] = final
+        if page["status"] == 404:
+            result["dead"].append(final)
+            continue
+        if not is_html(page):
+            result["assets"].append(final)
+            continue
+        if final in result["pages"]:
+            continue
+        result["pages"][final] = page["title"]
+        result["order"].append(final)
+        for link in links_of(page):
+            if is_internal(link) and link not in seen:
+                queue.append(link)
+    return result
+
+
+def paths(urls):
+    """Return the path of each URL, keeping the order."""
+    return [path_of(url) for url in urls]
+
+
+def external_links(page):
+    """Return the normalised links on a page that lead off the docs site."""
+    return [url for url in links_of(page) if not is_internal(url)]
+
+
+def section_of(url):
+    """Return the first segment of the URL's path, or "" for the home page.
+
+    ROOT + "/guide/install" is in section "guide".
+    """
+    return path_of(url).split("/")[0]
+
+
+def sections(result):
+    """Return {section: number of pages in it} for a crawl result."""
+    counts = {}
+    for url in result["order"]:
+        counts[section_of(url)] = counts.get(section_of(url), 0) + 1
+    return counts
+
+
+def titles_in(result, section):
+    """Return the titles of the crawled pages in one section, in crawl order."""
+    return [result["pages"][url] for url in result["order"] if section_of(url) == section]
+
+
+def depth_of(url):
+    """Return how many path segments the URL has: 0 for the home page, 2 for "/api/auth"."""
+    return len([part for part in path_of(url).split("/") if part])
+
+
+def deepest(result):
+    """Return the paths of the pages with the most path segments, sorted."""
+    if not result["order"]:
+        return []
+    most = max(depth_of(url) for url in result["order"])
+    return sorted(path_of(url) for url in result["order"] if depth_of(url) == most)
+
+
+def priority(url):
+    """Return the sitemap priority: 1.0 for the home page, 0.3 less per level, never below 0.2."""
+    return round(max(0.2, 1.0 - 0.3 * depth_of(url)), 1)
+
+
+def sitemap_entries(result):
+    """Return (path, title, priority) for every crawled page, sorted by path."""
+    entries = [(path_of(url), title, priority(url)) for url, title in result["pages"].items()]
+    return sorted(entries)
+
+
+def sitemap_lines(result):
+    """Return the sitemap as text lines such as "0.7 /guide/  Guide"."""
+    return ["%.1f %s  %s" % (rank, path, title) for path, title, rank in sitemap_entries(result)]
+
+
+def problems(result):
+    """Return text lines describing what needs fixing on the site."""
+    lines = ["dead link: %s" % path_of(url) for url in result["dead"]]
+    lines += ["redirect loop: %s" % path_of(url) for url in result["loops"]]
+    lines += ["redirect: %s -> %s" % (path_of(url), path_of(final)) for url, final in sorted(result["redirects"].items())]
+    return lines
+
+
+def summary(result):
+    """Return the counts for the crawl report."""
+    return {
+        "pages": len(result["pages"]),
+        "assets": len(result["assets"]),
+        "dead": len(result["dead"]),
+        "redirects": len(result["redirects"]),
+        "loops": len(result["loops"]),
+        "fetches": len(FETCHED),
+    }
+
+
+if __name__ == "__main__":
+    print("same page, three spellings:", {normalise(href) for href in ("/guide/", "/guide/#top", "/guide/index.html")})
+    print("old home resolves to:", resolve(ROOT + "/old-home")[0])
+    FETCHED.clear()
+    result = crawl("/")
+    print("crawled:", paths(result["order"]))
+    print("assets:", paths(result["assets"]), "| sections:", sections(result))
+    print("\n".join(sitemap_lines(result)))
+    print("\n".join(problems(result)))
+    print("summary:", summary(result))
+===HELPERS===
+fetch(url) -> {"status", "type", "location", "title", "links"}
+    The fake site. status is 200, 301 (then location holds the next address, as a path) or 404. type is the
+    Content-Type: "text/html; charset=utf-8" for most pages, plain "text/html" for /about, "application/pdf" for the manual.
+    links are hrefs as written on the page. Raises ValueError for a URL that does not start with ROOT exactly.
+ROOT
+    "https://docs.example.test"
+PAGES, ALIASES, REDIRECTS
+    The site: {path: (title, content type, links)}; /guide/index.html serves the same page as /guide/;
+    /old-home redirects to /, and /moved-a and /moved-b redirect to each other.
+FETCHED
+    Every URL passed to fetch() so far, in order. More than 200 fetches in one run raises RuntimeError.
+===TESTS===
+_ORDER = ["/", "/guide/", "/api/", "/about", "/guide/install", "/api/auth", "/api/users"]
+
+
+def test_normalise_host_and_fragment():
+    assert normalise("/guide/#top") == ROOT + "/guide/" and normalise("/") == ROOT + "/", "path or fragment handling is off"
+    assert normalise("https://Docs.Example.test/about") == ROOT + "/about", "the host should be lower-cased, got %r" % (normalise("https://Docs.Example.test/about"),)
+
+
+def test_normalise_index_html():
+    assert normalise("/guide/index.html") == ROOT + "/guide/", '"/guide/index.html" should become ".../guide/", got %r' % (normalise("/guide/index.html"),)
+    assert normalise("/index.html") == ROOT + "/", '"/index.html" is the home page'
+
+
+def test_is_html_ignores_the_charset():
+    assert is_html({"type": "text/html"}) and not is_html({"type": "application/pdf"}), "plain cases are off"
+    assert is_html({"type": "text/html; charset=utf-8"}), "a Content-Type with a charset is still HTML"
+
+
+def test_resolve_follows_a_redirect():
+    final, page = resolve(ROOT + "/old-home")
+    assert final == ROOT + "/" and page["title"] == "Docs home" and len(FETCHED) == 2, "/old-home should resolve to the home page in 2 fetches"
+
+
+def test_resolve_gives_up_on_a_loop():
+    assert resolve(ROOT + "/moved-a") == (ROOT + "/moved-a", None), "a redirect loop should give (url, None)"
+    assert len(FETCHED) == 4, "one fetch plus 3 redirects is 4 fetches, made %d" % len(FETCHED)
+
+
+def test_crawl_finds_the_seven_pages():
+    result = crawl("/")
+    assert paths(result["order"]) == _ORDER, "pages in crawl order are off: %r" % (paths(result["order"]),)
+    assert result["pages"][ROOT + "/api/auth"] == "Auth" and len(result["pages"]) == 7, "titles are off"
+
+
+def test_crawl_reports_the_rest():
+    result = crawl("/")
+    assert paths(result["assets"]) == ["/files/manual.pdf"], "assets are off: %r" % (paths(result["assets"]),)
+    assert paths(result["dead"]) == ["/api/v0"], "dead links are off: %r" % (paths(result["dead"]),)
+    assert result["redirects"] == {ROOT + "/old-home": ROOT + "/"} and paths(result["loops"]) == ["/moved-a"], "redirects or loops are off"
+
+
+def test_each_url_is_fetched_once():
+    crawl("/")
+    repeats = sorted(path_of(url) for url in set(FETCHED) if FETCHED.count(url) > 1)
+    assert repeats == ["/", "/moved-a", "/moved-b"], "only the redirect targets may be fetched again, but these were: %r" % (repeats,)
+    assert len(FETCHED) == 15, "the crawl needs 15 fetches, made %d" % len(FETCHED)
+
+
+def test_sections():
+    assert section_of(ROOT + "/guide/install") == "guide" and section_of(ROOT + "/") == "", "section_of is off: %r" % (section_of(ROOT + "/guide/install"),)
+    result = crawl("/")
+    assert sections(result) == {"": 1, "guide": 2, "api": 3, "about": 1}, "sections are off: %r" % (sections(result),)
+    assert titles_in(result, "api") == ["API reference", "Auth", "Users"] and deepest(result) == ["/api/auth", "/api/users", "/guide/install"], "titles_in or deepest is off"
+    assert external_links({"links": ["/a", "https://other.example.net/x"]}) == ["https://other.example.net/x"], "external_links is off"
+
+
+def test_sitemap_and_summary():
+    result = crawl("/")
+    assert sitemap_lines(result) == ["1.0 /  Docs home", "0.7 /about  About", "0.7 /api/  API reference", "0.4 /api/auth  Auth", "0.4 /api/users  Users",
+                                     "0.7 /guide/  Guide", "0.4 /guide/install  Install"], "sitemap is off: %r" % (sitemap_lines(result),)
+    assert problems(result) == ["dead link: /api/v0", "redirect loop: /moved-a", "redirect: /old-home -> /"], "problems are off: %r" % (problems(result),)
+    assert summary(result) == {"pages": 7, "assets": 1, "dead": 1, "redirects": 1, "loops": 1, "fetches": 15}, "summary is off: %r" % (summary(result),)
+===REVIEW===
+purpose: A crawler that builds a sitemap: it walks the docs site breadth-first, normalises URLs so each page has one key, follows redirects up to a limit, separates HTML pages from other files, and reports dead links, redirects and redirect loops alongside the sitemap.
+better: Use urllib.parse (urlsplit, urljoin) for URL handling; hand-written splitting misses relative links, ports, query strings and upper-case schemes.
+better: Remember where each link was found, so a dead link or redirect loop can be reported together with the page that needs editing.
+better: Keep the crawl polite and bounded: a maximum page count, a delay between requests and a check of robots.txt.
+better: Use collections.deque for the queue, and add the redirect target to the seen set so it is not fetched a second time.
+===BUG===
+type: web_crawler
+summary: cuts one character too many when shortening /index.html
+runtime: "/guide/index.html" has the 11 characters of "/index.html" removed and becomes "/guide", without the final slash. That is a different key from "/guide/", so the crawler queues it, fetches it, gets a 404 and reports /guide as a dead link. No exception.
+explain: Only "index.html" should go, leaving the slash in place. The slice has to remove len("index.html") characters, not len("/index.html").
+---find---
+        path = path[:-len("/index.html")]
+---replace---
+        path = path[:-len("index.html")]
+===BUG===
+type: web_crawler
+summary: the host keeps its capital letters
+runtime: The home page links to "https://Docs.Example.test/about". Its key keeps the capitals, is_internal() compares it with the lower-case ROOT and says it is not on the site, so /about is never crawled. The crawl ends with 6 pages instead of 7. No exception.
+explain: Host names are case-insensitive, so two spellings of one host must give one key. Lower-case the host when building the URL.
+---find---
+    return "%s://%s%s" % (scheme, host, path)
+---replace---
+    return "%s://%s%s" % (scheme, host.lower(), path)
+===BUG===
+type: web_crawler
+summary: compares the whole Content-Type header with "text/html"
+runtime: Most pages answer "text/html; charset=utf-8", which is not equal to "text/html". is_html() returns False for the home page, so the crawler files it under assets and never reads its links. The crawl ends with no pages at all. No exception.
+explain: A Content-Type header can carry parameters after a semicolon. Compare only the media type: the part before ";".
+---find---
+    return page["type"] == "text/html"
+---replace---
+    return page["type"].split(";")[0].strip() == "text/html"
+===BUG===
+type: web_crawler
+summary: follows redirects with no limit
+runtime: /moved-a redirects to /moved-b and /moved-b back to /moved-a. hops is counted but never checked, so the loop keeps fetching the two addresses until the fake site stops it with RuntimeError: fetch called more than 200 times (infinite loop?).
+explain: The docstring gives the rule: after MAX_REDIRECTS redirects, stop and return (url, None) with the address that was asked for.
+---find---
+    while page["status"] == 301:
+        url = normalise(page["location"])
+---replace---
+    while page["status"] == 301:
+        if hops == MAX_REDIRECTS:
+            return start, None
+        url = normalise(page["location"])
+===BUG===
+type: web_crawler
+summary: a link is only marked as seen when it is taken off the queue
+runtime: seen is updated when a URL is dequeued, not when it is queued. /api/ is linked from the home page and again from /guide/ before its turn comes, so it is queued twice and fetched twice; the same happens to /api/auth and /api/users. The crawl makes 18 fetches where 15 are enough. The page list is still right because of the later "already in pages" check.
+explain: Mark a URL as seen at the moment it is queued. Otherwise every page that links to it before it is processed adds another copy to the queue.
+---find---
+                queue.append(link)
+---replace---
+                seen.add(link)
+                queue.append(link)
+===BUG===
+type: parsing
+summary: split("/") on a path that starts with a slash gives "" first
+runtime: "/guide/install".split("/") is ["", "guide", "install"], so element 0 is always the empty string. section_of() returns "" for every page and sections() reports {"": 7}. No exception.
+explain: The text before the leading slash is an empty string and takes position 0. The first real segment is at position 1.
+---find---
+    return path_of(url).split("/")[0]
+---replace---
+    return path_of(url).split("/")[1]
+===END===

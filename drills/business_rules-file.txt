@@ -1,0 +1,145 @@
+===META===
+topic: business_rules
+level: file
+try: [points_for(order) for order in ORDERS]
+===TITLE===
+Loyalty points statement
+===TASK===
+statement(orders, redemptions, today) should follow the four numbered rules in the module docstring: 94 points earned, one redemption rejected and a balance of 4 for the sample account.
+===SETUP===
+TODAY = 400
+ORDERS = [
+    {"day": 20, "amount": 80.0, "double": False},
+    {"day": 35, "amount": 49.99, "double": False},
+    {"day": 200, "amount": 10.6, "double": True},
+    {"day": 390, "amount": 25.5, "double": False},
+]
+REDEMPTIONS = [50, 60, 40]
+
+
+def reset():
+    pass
+===CODE===
+"""Loyalty points for a shop account.
+
+An order is {"day": day number, "amount": dollars, "double": bool}. Days
+are counted as plain numbers, so "today - order day" is the order's age.
+
+The rules:
+1. An order earns 1 point per whole dollar. The cents of each order are
+   dropped before anything else happens.
+2. An order placed on a double-points day earns twice the points of rule 1.
+3. Points expire when they are more than 365 days old. Points earned
+   exactly 365 days ago still count.
+4. Redemptions are applied in order. A redemption larger than the current
+   balance is rejected whole and leaves the balance unchanged.
+"""
+
+EXPIRY_DAYS = 365
+
+
+def points_for(order):
+    """Return the points one order earns (rules 1 and 2)."""
+    amount = order["amount"] * 2 if order["double"] else order["amount"]
+    return int(amount)
+
+
+def live_orders(orders, today):
+    """Return the orders whose points have not expired (rule 3)."""
+    return [order for order in orders if today - order["day"] < EXPIRY_DAYS]
+
+
+def earned(orders, today):
+    """Return the unexpired points earned by the orders."""
+    return sum(points_for(order) for order in live_orders(orders, today))
+
+
+def apply_redemptions(balance, redemptions):
+    """Apply the redemptions in order (rule 4).
+
+    Returns (balance, rejected), where rejected lists the amounts that
+    were refused.
+    """
+    rejected = []
+    for amount in redemptions:
+        if amount > balance:
+            rejected.append(amount)
+        balance -= amount
+    return balance, rejected
+
+
+def expiring_soon(orders, today, within=30):
+    """Return the points that will expire in the next `within` days."""
+    return sum(points_for(order) for order in live_orders(orders, today) if today - order["day"] > EXPIRY_DAYS - within)
+
+
+def statement(orders, redemptions, today):
+    """Return the account statement: points earned, balance and rejected redemptions."""
+    points = earned(orders, today)
+    balance, rejected = apply_redemptions(points, redemptions)
+    return {"earned": points, "balance": balance, "rejected": rejected}
+
+
+if __name__ == "__main__":
+    print("points per order:", [points_for(order) for order in ORDERS])
+    print("still valid:", len(live_orders(ORDERS, TODAY)), "of", len(ORDERS), "orders")
+    print("statement:", statement(ORDERS, REDEMPTIONS, TODAY))
+===HELPERS===
+ORDERS
+    Four sample orders. On day 400 they are 380, 365, 200 and 10 days old; the third was placed on a
+    double-points day and cost 10.60.
+REDEMPTIONS, TODAY
+    The redemptions to apply, [50, 60, 40], and the statement day, 400.
+===TESTS===
+def test_points_for_an_order():
+    assert points_for({"amount": 49.99, "double": False}) == 49, "49.99 earns 49 points"
+    assert points_for({"amount": 10.6, "double": True}) == 20, "10.60 on a double day earns 2 x 10 = 20 points, got %r" % (points_for({"amount": 10.6, "double": True}),)
+
+
+def test_points_exactly_365_days_old_still_count():
+    assert [order["day"] for order in live_orders(ORDERS, TODAY)] == [35, 200, 390], "the order from day 35 is exactly 365 days old and still counts; got days %r" % ([order["day"] for order in live_orders(ORDERS, TODAY)],)
+
+
+def test_rejected_redemption_leaves_the_balance():
+    assert apply_redemptions(94, [50, 60, 40]) == (4, [60]), "50 and 40 are redeemed and 60 is rejected, got %r" % (apply_redemptions(94, [50, 60, 40]),)
+    assert apply_redemptions(10, [10]) == (0, []), "a redemption equal to the balance is allowed"
+
+
+def test_statement():
+    got = statement(ORDERS, REDEMPTIONS, TODAY)
+    assert got == {"earned": 94, "balance": 4, "rejected": [60]}, "statement is off: %r" % (got,)
+
+
+def test_expiring_soon():
+    assert expiring_soon(ORDERS, TODAY) == 49, "the 49 points from day 35 expire within 30 days, got %r" % (expiring_soon(ORDERS, TODAY),)
+===BUG===
+type: business_rules
+summary: doubles the dollars before dropping the cents
+runtime: For the 10.60 order on a double day the code computes int(10.6 * 2), which is int(21.2) = 21. Rule 1 drops the cents first, giving 10 points, and rule 2 doubles that to 20. The account is credited one point too many. No exception.
+explain: The rules have an order: whole dollars first, then the multiplier. Convert to points with int() before doubling.
+---find---
+    amount = order["amount"] * 2 if order["double"] else order["amount"]
+    return int(amount)
+---replace---
+    points = int(order["amount"])
+    return points * 2 if order["double"] else points
+===BUG===
+type: business_rules
+summary: points that are exactly 365 days old are treated as expired
+runtime: The order from day 35 is 365 days old on day 400. 365 < 365 is False, so it is dropped and its 49 points are lost: earned() returns 45 where 94 is right. No exception.
+explain: Rule 3 says points expire when they are more than 365 days old, so an age of exactly 365 is still valid. The comparison has to be <=.
+---find---
+    return [order for order in orders if today - order["day"] < EXPIRY_DAYS]
+---replace---
+    return [order for order in orders if today - order["day"] <= EXPIRY_DAYS]
+===BUG===
+type: business_rules
+summary: a rejected redemption is still subtracted from the balance
+runtime: The if only records the rejection; the subtraction below it runs either way. With a balance of 94 and redemptions of 50, 60 and 40, the 60 is rejected but still subtracted, leaving -16, which makes the 40 fail too. The result is (-56, [60, 40]) where (4, [60]) is right. No exception.
+explain: Rule 4 says a rejected redemption leaves the balance unchanged, so the loop has to skip the subtraction for it: continue after recording the rejection.
+---find---
+            rejected.append(amount)
+---replace---
+            rejected.append(amount)
+            continue
+===END===

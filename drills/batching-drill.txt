@@ -1,0 +1,87 @@
+===META===
+topic: batching
+level: drill
+try: send(EVENTS[:2])
+===TITLE===
+Send events in batches
+===TASK===
+send_all(events) should send every event in batches of at most 4 and return how many the API accepted.
+===SETUP===
+MAX_BATCH = 4
+SENT = []
+_calls = {"send": 0}
+
+
+def reset():
+    SENT.clear()
+    _calls["send"] = 0
+
+
+def send(batch):
+    _calls["send"] += 1
+    if _calls["send"] > 200:
+        raise RuntimeError("send called too many times (infinite loop?)")
+    if not batch:
+        raise ValueError("send() got an empty batch")
+    if len(batch) > MAX_BATCH:
+        raise ValueError("batch too large: %d items, the limit is %d" % (len(batch), MAX_BATCH))
+    SENT.append(list(batch))
+    return {"accepted": len(batch)}
+===CODE===
+EVENTS = ["evt-%02d" % n for n in range(1, 11)]
+
+
+def send_all(events, batch_size=4):
+    """Send every event with send(batch), at most batch_size per call.
+    Returns the number of events the API accepted.
+    """
+    sent = 0
+    batch = []
+    for event in events:
+        batch.append(event)
+        if len(batch) == batch_size:
+            sent += send(batch)["accepted"]
+            batch = []
+    return sent
+
+
+if __name__ == "__main__":
+    print("accepted", send_all(EVENTS), "of", len(EVENTS))
+    print("batch sizes:", [len(b) for b in SENT])
+===HELPERS===
+send(batch) -> {"accepted": n}
+    Fake ingest API. Takes a non-empty list of at most MAX_BATCH (4) items; anything else raises ValueError.
+SENT
+    Every batch the fake API has accepted so far, in order. Print it after a run.
+EVENTS (in your code)
+    Ten sample events, "evt-01" to "evt-10". Edit the list to try other sizes.
+===TESTS===
+def test_everything_is_sent():
+    got = send_all(["e%d" % i for i in range(10)])
+    assert got == 10, "10 events went in but %d were accepted" % got
+
+
+def test_batch_sizes():
+    send_all(["e%d" % i for i in range(10)])
+    sizes = [len(b) for b in SENT]
+    assert sizes == [4, 4, 2], "expected batch sizes [4, 4, 2], got %r" % sizes
+
+
+def test_exact_multiple():
+    assert send_all(["e%d" % i for i in range(8)]) == 8, "8 events should all be accepted"
+    assert [len(b) for b in SENT] == [4, 4], "8 events should go out as two full batches"
+
+
+def test_no_events_no_calls():
+    assert send_all([]) == 0 and SENT == [], "no events should mean no calls to send()"
+===BUG===
+summary: final partial batch never sent
+runtime: With 10 events and a batch size of 4, the loop sends two full batches and leaves evt-09 and evt-10 sitting in batch. The function returns 8 and SENT holds sizes [4, 4]. No exception.
+explain: The batch is flushed only when it is full, so whatever is left over after the loop is dropped. The leftover needs one more send after the loop, guarded so an empty batch is not sent.
+---find---
+    return sent
+---replace---
+    if batch:
+        sent += send(batch)["accepted"]
+    return sent
+===END===

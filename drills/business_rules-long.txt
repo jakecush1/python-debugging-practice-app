@@ -1,0 +1,407 @@
+===META===
+topic: business_rules
+level: long
+try: seat_cost(23), seat_cost(8)
+===TITLE===
+Subscription billing rules
+===TASK===
+run_billing(accounts, users) should follow the seven numbered rules in the module docstring: three invoices totalling 322.60 for the sample accounts, with the trial and the cancelled account skipped.
+===SETUP===
+ACCOUNTS = [
+    {"id": "acme", "plan": "team", "status": "active", "annual": True, "partner": True, "months": 30},
+    {"id": "bolt", "plan": "starter", "status": "active", "nonprofit": True, "months": 3},
+    {"id": "cove", "plan": "team", "status": "trial", "months": 0},
+    {"id": "dune", "plan": "starter", "status": "cancelled", "months": 14},
+    {"id": "echo", "plan": "starter", "status": "past_due", "nonprofit": True, "months": 8},
+]
+
+
+def _people(active, invited=0, suspended=0):
+    return ([{"status": "active"} for _ in range(active)] + [{"status": "invited"} for _ in range(invited)]
+            + [{"status": "suspended"} for _ in range(suspended)])
+
+
+USERS = {"acme": _people(23, 2, 1), "bolt": _people(4, 1), "cove": _people(3), "dune": _people(2), "echo": _people(8, 0, 1)}
+
+
+def reset():
+    pass
+
+
+def get_accounts():
+    return [dict(account) for account in ACCOUNTS]
+===CODE===
+"""Monthly billing for a subscription product. All amounts are whole cents.
+
+The rules:
+1. Seats are priced in graduated tiers: the first 5 seats cost 10.00
+   each, seats 6 to 20 cost 8.00 each and every seat above 20 costs 6.00.
+   Each seat is charged at the price of the tier it falls in.
+2. Only users whose status is "active" take up a seat. Invited and
+   suspended users are not charged for.
+3. Discounts do not add up. Annual billing gives 15 percent, a partner
+   account 20 percent and an account of 24 months or more 10 percent;
+   when several apply, only the largest is used.
+4. A non-profit account pays half the plan's base fee.
+5. An account that starts on day d of the 30-day billing month pays for
+   the days d to 30, counting day d itself: starting on day 1 costs the
+   whole month, starting on day 30 costs one day.
+6. Accounts in trial and cancelled accounts are not invoiced.
+7. Refunds on an invoice may never add up to more than was paid on it.
+"""
+
+PLANS = {"starter": {"base": 1900}, "team": {"base": 4900}}
+SEAT_TIERS = [(5, 1000), (20, 800), (None, 600)]
+MONTH_DAYS = 30
+
+
+def seat_cost(seats):
+    """Return the monthly cost of a number of seats (rule 1).
+
+    SEAT_TIERS lists (last seat of the tier, price per seat); None marks
+    the open-ended top tier.
+    """
+    for last_seat, price in SEAT_TIERS:
+        if last_seat is None or seats <= last_seat:
+            return seats * price
+
+
+def billable_seats(users):
+    """Return how many of an account's users take up a seat (rule 2)."""
+    return sum(1 for user in users if user["status"] != "suspended")
+
+
+def discount_percent(account):
+    """Return the discount percentage for an account (rule 3)."""
+    percents = []
+    if account.get("annual"):
+        percents.append(15)
+    if account.get("partner"):
+        percents.append(20)
+    if account.get("months", 0) >= 24:
+        percents.append(10)
+    return sum(percents)
+
+
+def plan_for(account):
+    """Return the plan dict an account is charged by, with rule 4 applied to its base fee."""
+    plan = PLANS[account["plan"]]
+    if account.get("nonprofit"):
+        plan["base"] = plan["base"] // 2
+    return plan
+
+
+def monthly_total(account, users):
+    """Return the charge for a full month: base fee plus seats, less the discount, rounded down."""
+    gross = plan_for(account)["base"] + seat_cost(billable_seats(users))
+    return gross * (100 - discount_percent(account)) // 100
+
+
+def annual_total(account, users):
+    """Return what an account pays over twelve full months at today's seats and discount."""
+    return 12 * monthly_total(account, users)
+
+
+def seats_to_next_tier(seats):
+    """Return how many more seats are needed before a seat falls in a cheaper tier, or None in the top tier."""
+    for last_seat, _ in SEAT_TIERS:
+        if last_seat is not None and seats <= last_seat:
+            return last_seat - seats + 1
+    return None
+
+
+def prorate(amount, start_day):
+    """Return the part of a monthly amount owed by an account that starts on start_day (rule 5), rounded down."""
+    return amount * (MONTH_DAYS - start_day) // MONTH_DAYS
+
+
+def is_billable(account):
+    """True when the account gets an invoice (rule 6)."""
+    return account["status"] != "trial" or account["status"] != "cancelled"
+
+
+def invoice_for(account, users, start_day=1):
+    """Return the month's invoice for an account, or None when it is not billable.
+
+    An invoice is {"account", "seats", "total", "paid", "refunded"}.
+    """
+    if not is_billable(account):
+        return None
+    total = prorate(monthly_total(account, users), start_day)
+    return {"account": account["id"], "seats": billable_seats(users), "total": total, "paid": 0, "refunded": 0}
+
+
+def pay(invoice):
+    """Record that an invoice was paid in full."""
+    invoice["paid"] = invoice["total"]
+
+
+def refund(invoice, amount):
+    """Refund part of a paid invoice (rule 7).
+
+    Raises ValueError for an amount that is not positive or that is more
+    than is still left to refund.
+    """
+    if amount <= 0:
+        raise ValueError("a refund must be positive")
+    if amount > invoice["paid"]:
+        raise ValueError("cannot refund more than was paid")
+    invoice["refunded"] += amount
+
+
+def balance(invoice):
+    """Return what the company has kept of an invoice: paid less refunded."""
+    return invoice["paid"] - invoice["refunded"]
+
+
+def amount_due(invoice):
+    """Return what is still to be paid on an invoice."""
+    return invoice["total"] - invoice["paid"]
+
+
+def money(cents):
+    """Return cents as text with two decimals, such as "189.60"."""
+    return "%d.%02d" % divmod(cents, 100)
+
+
+def describe(invoice):
+    """Return one line for an invoice, such as "acme  23 seats    189.60"."""
+    return "%-5s %2d seats %9s" % (invoice["account"], invoice["seats"], money(invoice["total"]))
+
+
+def run_billing(accounts, users):
+    """Invoice every billable account for a full month.
+
+    users maps an account id to its list of users. Returns
+    {"invoices": [...], "skipped": [account ids], "total": cents}.
+    """
+    invoices, skipped = [], []
+    for account in accounts:
+        invoice = invoice_for(account, users[account["id"]])
+        if invoice is None:
+            skipped.append(account["id"])
+        else:
+            invoices.append(invoice)
+    return {"invoices": invoices, "skipped": skipped, "total": sum(invoice["total"] for invoice in invoices)}
+
+
+def accounts_by_status(accounts):
+    """Return {status: [account ids]} with the ids in input order."""
+    groups = {}
+    for account in accounts:
+        groups.setdefault(account["status"], []).append(account["id"])
+    return groups
+
+
+def total_paid(invoices):
+    """Return everything paid on the invoices, in cents."""
+    return sum(invoice["paid"] for invoice in invoices)
+
+
+def total_refunded(invoices):
+    """Return everything refunded on the invoices, in cents."""
+    return sum(invoice["refunded"] for invoice in invoices)
+
+
+def largest_invoice(invoices):
+    """Return the account id with the highest invoice total, or None when there are no invoices."""
+    if not invoices:
+        return None
+    return max(invoices, key=lambda invoice: invoice["total"])["account"]
+
+
+def unpaid(invoices):
+    """Return the account ids whose invoices are not fully paid, in order."""
+    return [invoice["account"] for invoice in invoices if amount_due(invoice) > 0]
+
+
+def seats_by_status(users):
+    """Return {status: number of users} for one account."""
+    counts = {}
+    for user in users:
+        counts[user["status"]] = counts.get(user["status"], 0) + 1
+    return counts
+
+
+def upgrade_cost(account, users, new_plan, day):
+    """Return what moving to another plan on a given day costs for the rest of the month.
+
+    It is the prorated difference between the two base fees; a move to a
+    cheaper plan costs nothing.
+    """
+    difference = PLANS[new_plan]["base"] - PLANS[account["plan"]]["base"]
+    return prorate(max(0, difference), day)
+
+
+if __name__ == "__main__":
+    print("23 seats cost", seat_cost(23), "| 8 seats cost", seat_cost(8))
+    print("acme's discount:", discount_percent(ACCOUNTS[0]), "percent | seats charged:", billable_seats(USERS["acme"]))
+    print("a full month of 30.00:", prorate(3000, 1), "| from day 30:", prorate(3000, 30))
+    result = run_billing(get_accounts(), USERS)
+    for invoice in result["invoices"]:
+        print(describe(invoice))
+    print("skipped:", result["skipped"], "| total:", money(result["total"]))
+    print("the starter base fee is now", PLANS["starter"]["base"])
+===HELPERS===
+get_accounts() -> list of dicts
+    A fresh copy of five accounts: acme (team, annual, partner, 30 months), bolt (starter, non-profit), cove (team,
+    in trial), dune (starter, cancelled) and echo (starter, non-profit, past due).
+USERS
+    {account id: list of users}. acme has 23 active, 2 invited and 1 suspended user; bolt 4 active and 1 invited;
+    cove 3 active; dune 2 active; echo 8 active and 1 suspended.
+ACCOUNTS
+    The data behind get_accounts().
+===TESTS===
+def _raises(kind, call, *args):
+    try:
+        call(*args)
+    except kind:
+        return True
+    return False
+
+
+def _account(name):
+    return next(account for account in get_accounts() if account["id"] == name)
+
+
+def test_rule_1_graduated_seat_prices():
+    assert seat_cost(4) == 4000 and seat_cost(5) == 5000 and seat_cost(0) == 0, "seats in the first tier cost 10.00 each"
+    assert seat_cost(8) == 7400, "8 seats are 5 at 10.00 and 3 at 8.00, so 7400; got %r" % (seat_cost(8),)
+    assert seat_cost(20) == 17000 and seat_cost(23) == 18800, "23 seats are 5000 + 12000 + 1800 = 18800, got %r" % (seat_cost(23),)
+
+
+def test_rule_2_only_active_users_are_seats():
+    assert billable_seats(USERS["acme"]) == 23, "acme has 23 active users (2 invited, 1 suspended), got %r" % (billable_seats(USERS["acme"]),)
+    assert billable_seats(USERS["echo"]) == 8 and billable_seats([]) == 0 and seats_by_status(USERS["bolt"]) == {"active": 4, "invited": 1}, "seat counts are off"
+
+
+def test_rule_3_only_the_largest_discount():
+    assert discount_percent(_account("acme")) == 20, "annual (15), partner (20) and loyalty (10) give 20, got %r" % (discount_percent(_account("acme")),)
+    assert discount_percent(_account("bolt")) == 0 and discount_percent({"annual": True, "months": 24}) == 15 and discount_percent({"months": 24}) == 10, "single discounts are off"
+
+
+def test_rule_4_half_base_fee_for_non_profits():
+    bolt = _account("bolt")
+    assert plan_for(bolt)["base"] == 950 and plan_for(_account("acme"))["base"] == 4900, "a non-profit on starter pays a base fee of 950"
+    assert plan_for(bolt)["base"] == 950, "asking again should still give 950, got %r" % (plan_for(bolt)["base"],)
+    assert PLANS["starter"]["base"] == 1900, "the plan table itself must not change, but starter is now %r" % (PLANS["starter"]["base"],)
+
+
+def test_rule_5_proration_counts_the_first_day():
+    assert prorate(3000, 1) == 3000, "starting on day 1 costs the whole month, got %r" % (prorate(3000, 1),)
+    assert prorate(3000, 30) == 100 and prorate(3000, 16) == 1500 and prorate(1000, 29) == 66, "day 30 costs one day and day 16 half a month, got %r and %r" % (prorate(3000, 30), prorate(3000, 16))
+
+
+def test_rule_6_trial_and_cancelled_are_skipped():
+    assert is_billable(_account("acme")) and is_billable(_account("echo")), "active and past-due accounts are invoiced"
+    assert not is_billable(_account("cove")) and not is_billable(_account("dune")), "accounts in trial and cancelled accounts are not invoiced"
+    assert invoice_for(_account("cove"), USERS["cove"]) is None, "no invoice for an account in trial"
+
+
+def test_rule_7_refunds_never_exceed_the_payment():
+    invoice = invoice_for(_account("bolt"), USERS["bolt"])
+    pay(invoice)
+    refund(invoice, 3000)
+    assert _raises(ValueError, refund, invoice, 2000), "3000 of 4950 is refunded already, so 2000 more is too much"
+    refund(invoice, 1950)
+    assert balance(invoice) == 0 and invoice["refunded"] == 4950 and _raises(ValueError, refund, invoice, 1) and _raises(ValueError, refund, invoice, 0), "the invoice is fully refunded now"
+
+
+def test_invoices():
+    assert monthly_total(_account("acme"), USERS["acme"]) == 18960, "acme: (4900 + 18800) less 20 percent is 18960, got %r" % (monthly_total(_account("acme"), USERS["acme"]),)
+    assert invoice_for(_account("echo"), USERS["echo"]) == {"account": "echo", "seats": 8, "total": 8350, "paid": 0, "refunded": 0}, "echo: 950 + 7400 = 8350, got %r" % (invoice_for(_account("echo"), USERS["echo"]),)
+    assert invoice_for(_account("bolt"), USERS["bolt"], start_day=16)["total"] == 2475, "bolt from day 16 pays half of 4950"
+
+
+def test_run_billing():
+    result = run_billing(get_accounts(), USERS)
+    assert [(invoice["account"], invoice["total"]) for invoice in result["invoices"]] == [("acme", 18960), ("bolt", 4950), ("echo", 8350)], "invoices are off: %r" % ([(invoice["account"], invoice["total"]) for invoice in result["invoices"]],)
+    assert result["skipped"] == ["cove", "dune"] and result["total"] == 32260, "skipped or total is off: %r, %r" % (result["skipped"], result["total"])
+
+
+def test_small_helpers():
+    invoices = run_billing(get_accounts(), USERS)["invoices"]
+    pay(invoices[1])
+    assert largest_invoice(invoices) == "acme" and largest_invoice([]) is None and unpaid(invoices) == ["acme", "echo"] and amount_due(invoices[1]) == 0, "largest_invoice, unpaid or amount_due is off"
+    assert describe(invoices[0]) == "acme  23 seats    189.60" and money(5) == "0.05", "describe or money is off: %r" % (describe(invoices[0]),)
+    assert annual_total(_account("bolt"), USERS["bolt"]) == 59400 and seats_to_next_tier(4) == 2 and seats_to_next_tier(20) == 1 and seats_to_next_tier(21) is None, "annual_total or seats_to_next_tier is off"
+    assert accounts_by_status(get_accounts()) == {"active": ["acme", "bolt"], "trial": ["cove"], "cancelled": ["dune"], "past_due": ["echo"]} and total_paid(invoices) == 4950 and total_refunded(invoices) == 0, "accounts_by_status, total_paid or total_refunded is off"
+    assert upgrade_cost(_account("bolt"), USERS["bolt"], "team", 16) == 1500 and upgrade_cost(_account("acme"), USERS["acme"], "starter", 1) == 0, "upgrade_cost is off"
+===REVIEW===
+purpose: The billing rules of a subscription product: graduated seat prices, which users count as seats, a single best discount, a reduced base fee for non-profits, proration by days, which accounts are invoiced and a limit on refunds.
+better: Name each rule in one small function and one test with the rule's number, including its boundary cases (seat 5 and 6, day 1 and 30, a refund of exactly the rest), so a change to a rule has one obvious place.
+better: Make the price tables read-only (a frozen dataclass or MappingProxyType) so no calculation can change them for the next account.
+better: Keep an explanation with every invoice (seats per tier, discount used, days charged); when a customer disputes an amount, the reasons should not have to be recomputed.
+===BUG===
+type: business_rules
+summary: charges every seat at the price of the highest tier reached
+runtime: The loop finds the tier the seat count falls in and multiplies all the seats by that tier's price. 8 seats cost 8 * 800 = 6400 where the rule gives 5 * 1000 + 3 * 800 = 7400, and 23 seats cost 13800 where 18800 is due. Adding a sixth seat makes the whole bill cheaper. No exception.
+explain: Rule 1 is graduated pricing: each seat pays the price of its own tier. The cost has to be added up tier by tier, counting only the seats that fall inside each one.
+---find---
+    for last_seat, price in SEAT_TIERS:
+        if last_seat is None or seats <= last_seat:
+            return seats * price
+---replace---
+    cost, counted = 0, 0
+    for last_seat, price in SEAT_TIERS:
+        upto = seats if last_seat is None else min(seats, last_seat)
+        cost += (upto - counted) * price
+        counted = upto
+        if counted == seats:
+            break
+    return cost
+===BUG===
+type: business_rules
+summary: counts everyone who is not suspended, so invited users are charged for
+runtime: The test leaves out suspended users only. acme's 2 invited users are counted as seats: billable_seats() returns 25 where 23 is right, and bolt is charged for 5 seats with 4 active users. No exception.
+explain: Rule 2 names the one status that counts. Test for it directly: user["status"] == "active".
+---find---
+    return sum(1 for user in users if user["status"] != "suspended")
+---replace---
+    return sum(1 for user in users if user["status"] == "active")
+===BUG===
+type: business_rules
+summary: adds the discounts together
+runtime: acme qualifies for 15, 20 and 10 percent. sum() gives 45 percent, so its 237.00 becomes 130.35 where the rule allows 20 percent and 189.60. No exception.
+explain: Rule 3 says the discounts do not add up and only the largest applies: max(percents, default=0).
+---find---
+    return sum(percents)
+---replace---
+    return max(percents, default=0)
+===BUG===
+type: mutable_state
+summary: halves the base fee in the shared PLANS table
+runtime: plan is the dict stored in PLANS, not a copy. For a non-profit the function writes the halved fee back into it: after bolt's invoice the starter plan costs 950 for everyone, echo is then charged a base fee of 475, and every further call halves it again. No exception.
+explain: Work on a copy of the plan, dict(PLANS[account["plan"]]), so the price table stays as it was.
+---find---
+    plan = PLANS[account["plan"]]
+---replace---
+    plan = dict(PLANS[account["plan"]])
+===BUG===
+type: boundaries
+summary: the day the account starts is not counted
+runtime: MONTH_DAYS - start_day is the number of days after the start day. Starting on day 1 is charged 29 days of 30, so prorate(3000, 1) returns 2900 where the whole 3000 is due, and starting on day 30 is free. Every invoice in a normal run is one thirtieth too low. No exception.
+explain: Rule 5 counts day d itself, so the number of days charged is MONTH_DAYS - start_day + 1.
+---find---
+    return amount * (MONTH_DAYS - start_day) // MONTH_DAYS
+---replace---
+    return amount * (MONTH_DAYS - start_day + 1) // MONTH_DAYS
+===BUG===
+type: business_rules
+summary: "is not trial or is not cancelled" is true for every status
+runtime: A status cannot be both "trial" and "cancelled", so at least one of the two comparisons is always True and is_billable() returns True for every account. cove, which is in trial, and dune, which is cancelled, both get invoices, and nothing is skipped. No exception.
+explain: "Neither trial nor cancelled" needs and, not or: account["status"] not in ("trial", "cancelled").
+---find---
+    return account["status"] != "trial" or account["status"] != "cancelled"
+---replace---
+    return account["status"] not in ("trial", "cancelled")
+===BUG===
+type: business_rules
+summary: compares each refund with the payment, not with what is left of it
+runtime: Every refund up to the full payment is accepted on its own. On a 49.50 invoice a refund of 30.00 and then one of 20.00 both pass, so 50.00 is refunded on 49.50 paid, and the same refund could be repeated without limit. No exception.
+explain: Rule 7 is about the total. What may still be refunded is invoice["paid"] - invoice["refunded"].
+---find---
+    if amount > invoice["paid"]:
+---replace---
+    if amount > invoice["paid"] - invoice["refunded"]:
+===END===

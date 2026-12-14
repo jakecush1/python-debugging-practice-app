@@ -1,0 +1,64 @@
+===META===
+topic: docstring_contract
+level: drill
+try: get_scores()
+===TITLE===
+Top scores
+===TASK===
+top_scores(scores) should return the three highest scores and leave the caller's list untouched.
+===SETUP===
+SCORES = [72, 95, 88, 61, 99, 80]
+
+
+def reset():
+    pass
+
+
+def get_scores():
+    return list(SCORES)
+===CODE===
+def top_scores(scores, n=3):
+    """Return the n highest scores, highest first.
+
+    Does not modify the list that is passed in.
+    Returns [] when scores is empty.
+    """
+    scores.sort(reverse=True)
+    return scores[:n]
+
+
+if __name__ == "__main__":
+    scores = get_scores()
+    print("top 3:", top_scores(scores))
+    print("scores afterwards:", scores)
+===HELPERS===
+get_scores() -> list of int
+    A fresh copy of SCORES on every call.
+SCORES
+    [72, 95, 88, 61, 99, 80], in the order the server stores them.
+===TESTS===
+def test_top_three():
+    assert top_scores(get_scores()) == [99, 95, 88], "expected [99, 95, 88]"
+
+
+def test_input_is_left_alone():
+    scores = get_scores()
+    top_scores(scores)
+    assert scores == SCORES, "the caller's list was changed"
+
+
+def test_empty_list():
+    assert top_scores([]) == [], "an empty list should give []"
+
+
+def test_n_larger_than_the_list():
+    assert top_scores([5, 7], n=5) == [7, 5], "expected every score, highest first"
+===BUG===
+summary: sorts the caller's list in place
+runtime: list.sort() reorders the very list the caller passed in. The return value is right, [99, 95, 88], but afterwards the caller's scores is [99, 95, 88, 80, 72, 61] instead of the original order. No exception.
+explain: The docstring promises not to modify the argument. sorted() returns a new list and leaves the original alone; .sort() mutates in place.
+---find---
+    scores.sort(reverse=True)
+---replace---
+    scores = sorted(scores, reverse=True)
+===END===

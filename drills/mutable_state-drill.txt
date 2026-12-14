@@ -1,0 +1,61 @@
+===META===
+topic: mutable_state
+level: drill
+try: add_tag("first")
+===TITLE===
+Tag a new ticket
+===TASK===
+label_ticket(ticket_id, tag) should give every new ticket its own list holding just that one tag.
+===SETUP===
+def reset():
+    pass
+===CODE===
+def add_tag(tag, tags=[]):
+    """Return tags with tag added; without tags, start from a new empty list each time."""
+    tags.append(tag)
+    return tags
+
+
+def label_ticket(ticket_id, tag):
+    """Return a new ticket dict with its own list holding the one tag."""
+    return {"id": ticket_id, "tags": add_tag(tag)}
+
+
+if __name__ == "__main__":
+    first = label_ticket(1, "bug")
+    second = label_ticket(2, "billing")
+    print("ticket 1:", first["tags"])
+    print("ticket 2:", second["tags"])
+===HELPERS===
+No helpers in this drill.
+    add_tag() and label_ticket() are plain functions. Call label_ticket() a few times and print each ticket's tags.
+===TESTS===
+def test_second_ticket_starts_empty():
+    label_ticket(1, "bug")
+    assert label_ticket(2, "billing")["tags"] == ["billing"], "ticket 2 should have only its own tag"
+
+
+def test_tickets_do_not_share_a_list():
+    first = label_ticket(1, "bug")
+    label_ticket(2, "billing")
+    assert first["tags"] == ["bug"], "ticket 1's tags changed when ticket 2 was created: %r" % (first["tags"],)
+
+
+def test_explicit_list_still_works():
+    mine = ["a"]
+    assert add_tag("b", mine) == ["a", "b"] and mine == ["a", "b"], "a list that is passed in should get the tag"
+===BUG===
+summary: the default list is created once and shared by every call
+runtime: The [] in the signature is built a single time, when the function is defined. label_ticket(1, "bug") appends to it, and label_ticket(2, "billing") appends to the same list: ticket 2 gets ["bug", "billing"], and ticket 1's tags now read ["bug", "billing"] too, because both tickets hold that one list. No exception.
+explain: Default values are evaluated once, not on each call, so a mutable default keeps whatever earlier calls put in it. Use None as the default and create the list inside the function.
+---find---
+def add_tag(tag, tags=[]):
+    """Return tags with tag added; without tags, start from a new empty list each time."""
+    tags.append(tag)
+---replace---
+def add_tag(tag, tags=None):
+    """Return tags with tag added; without tags, start from a new empty list each time."""
+    if tags is None:
+        tags = []
+    tags.append(tag)
+===END===

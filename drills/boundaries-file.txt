@@ -1,0 +1,126 @@
+===META===
+topic: boundaries
+level: file
+try: sorted(SCORES.items(), key=lambda item: -item[1])
+===TITLE===
+Tournament leaderboard
+===TASK===
+The leaderboard should give tied players the same rank, let a score equal to the cut-off qualify, and measure the gaps between neighbours without running off the end of the list.
+===SETUP===
+SCORES = {"ana": 90, "ben": 85, "chloe": 85, "dev": 70, "eli": 70, "fay": 40}
+
+
+def reset():
+    pass
+===CODE===
+"""Rankings for a tournament.
+
+scores maps each player to a score; higher is better. Ranks start at 1.
+"""
+
+
+def ordered(scores):
+    """Return (player, score) pairs, best score first; equal scores in name order."""
+    return sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+
+
+def ranks(scores):
+    """Return {player: rank}.
+
+    Players with the same score share a rank, and the ranks after a tie
+    are skipped: scores of 90, 85, 85 and 70 rank 1, 2, 2 and 4.
+    """
+    table = ordered(scores)
+    result = {}
+    for position, (player, score) in enumerate(table, 1):
+        result[player] = position
+    return result
+
+
+def qualifiers(scores, cutoff):
+    """Return the players who qualify, in name order.
+
+    A player qualifies with a score of cutoff or more.
+    """
+    return sorted(player for player, score in scores.items() if score > cutoff)
+
+
+def biggest_gap(scores):
+    """Return the largest difference between two neighbouring scores in the ranking.
+
+    With fewer than two players there are no neighbours and the result is 0.
+    """
+    values = [score for _, score in ordered(scores)]
+    gaps = [values[i] - values[i + 1] for i in range(len(values))]
+    return max(gaps, default=0)
+
+
+def podium(scores):
+    """Return the players ranked 1, 2 or 3, best first; ties can make this more than three."""
+    table = ranks(scores)
+    return [player for player, _ in ordered(scores) if table[player] <= 3]
+
+
+def leaderboard(scores):
+    """Return one line per player, such as "2. ben 85"."""
+    table = ranks(scores)
+    return ["%d. %s %d" % (table[player], player, score) for player, score in ordered(scores)]
+
+
+if __name__ == "__main__":
+    print("\n".join(leaderboard(SCORES)))
+    print("podium:", podium(SCORES), "| qualify at 70:", qualifiers(SCORES, 70))
+    print("biggest gap:", biggest_gap(SCORES))
+===HELPERS===
+SCORES
+    Sample input: {"ana": 90, "ben": 85, "chloe": 85, "dev": 70, "eli": 70, "fay": 40}. ben and chloe are tied,
+    and so are dev and eli.
+===TESTS===
+def test_ties_share_a_rank():
+    assert ranks(SCORES) == {"ana": 1, "ben": 2, "chloe": 2, "dev": 4, "eli": 4, "fay": 6}, "ranks are off: %r" % (ranks(SCORES),)
+
+
+def test_leaderboard_and_podium():
+    assert leaderboard(SCORES)[:3] == ["1. ana 90", "2. ben 85", "2. chloe 85"], "leaderboard is off: %r" % (leaderboard(SCORES)[:3],)
+    assert podium(SCORES) == ["ana", "ben", "chloe"], "podium is off: %r" % (podium(SCORES),)
+
+
+def test_cutoff_score_qualifies():
+    assert qualifiers(SCORES, 70) == ["ana", "ben", "chloe", "dev", "eli"], "a score of exactly 70 qualifies, got %r" % (qualifiers(SCORES, 70),)
+    assert qualifiers(SCORES, 91) == [], "nobody reaches 91"
+
+
+def test_biggest_gap():
+    assert biggest_gap(SCORES) == 30, "the biggest gap is 70 to 40, got %r" % (biggest_gap(SCORES),)
+    assert biggest_gap({"solo": 5}) == 0 and biggest_gap({}) == 0, "one player or none has no gap"
+===BUG===
+type: boundaries
+summary: tied players get consecutive ranks
+runtime: Every player's rank is simply their position in the sorted list. ben and chloe both scored 85 but are ranked 2 and 3, and dev and eli are 4 and 5. The leaderboard shows "3. chloe 85", and the podium lists ana, ben, chloe only by luck of the order. No exception.
+explain: Position and rank differ when scores tie. A player whose score equals the previous player's takes that player's rank; otherwise the rank is the position.
+---find---
+        result[player] = position
+---replace---
+        if position > 1 and score == table[position - 2][1]:
+            result[player] = result[table[position - 2][0]]
+        else:
+            result[player] = position
+===BUG===
+type: boundaries
+summary: a score equal to the cut-off does not qualify
+runtime: score > cutoff leaves out a score of exactly 70. qualifiers(SCORES, 70) returns ana, ben and chloe; dev and eli, who scored 70, are missing. No exception.
+explain: "cutoff or more" includes the cut-off itself, so the comparison is >=.
+---find---
+    return sorted(player for player, score in scores.items() if score > cutoff)
+---replace---
+    return sorted(player for player, score in scores.items() if score >= cutoff)
+===BUG===
+type: boundaries
+summary: compares the last score with a neighbour that does not exist
+runtime: The loop runs i over every position, including the last. For the last one values[i + 1] is past the end of the list and raises IndexError: list index out of range. It happens for any non-empty scores, including a single player.
+explain: n values have n - 1 neighbouring pairs. The loop has to stop one short: range(len(values) - 1).
+---find---
+    gaps = [values[i] - values[i + 1] for i in range(len(values))]
+---replace---
+    gaps = [values[i] - values[i + 1] for i in range(len(values) - 1)]
+===END===

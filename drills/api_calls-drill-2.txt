@@ -1,0 +1,72 @@
+===META===
+topic: api_calls
+level: drill
+try: requests.get(API + "/me", headers={"Authorization": "Bearer " + TOKEN}).json()
+===TITLE===
+Who am I
+===TASK===
+whoami(token) should call GET /me with the token in the Authorization header and return the account's name.
+===SETUP===
+import mockhttp
+
+API = "https://api.example.test"
+TOKEN = "t0ken-123"
+
+
+def reset():
+    pass
+
+
+def _server(request):
+    if request.headers.get("Authorization") != "Bearer " + TOKEN:
+        return 401, {"error": 'expected the header "Authorization: Bearer <token>"'}
+    if request.method == "GET" and request.path == "/me":
+        return {"id": 7, "name": "Ana Byron"}
+    return 404, {"error": "not found"}
+
+
+mockhttp.serve(_server)
+===CODE===
+import requests
+
+
+def whoami(token):
+    """Return the name of the account the token belongs to.
+
+    GET /me needs the header "Authorization: Bearer <token>" and answers
+    {"id": ..., "name": ...}.
+    """
+    resp = requests.get(API + "/me", headers={"Authorization": token})
+    resp.raise_for_status()
+    return resp.json()["name"]
+
+
+if __name__ == "__main__":
+    print("signed in as", whoami(TOKEN))
+===HELPERS===
+requests (the real library)
+    Calls go to this drill's fake API. Nothing leaves the page.
+API, TOKEN
+    "https://api.example.test" and a valid token.
+GET /me -> 200 {"id": 7, "name": "Ana Byron"}
+    Needs the header "Authorization: Bearer <TOKEN>". Anything else in that header, or no header, answers 401.
+mockhttp.calls
+    The requests received so far. After a call, look at mockhttp.calls[-1].headers.
+===TESTS===
+def test_whoami():
+    assert whoami(TOKEN) == "Ana Byron", "whoami should return the account name"
+
+
+def test_header_has_the_scheme():
+    whoami(TOKEN)
+    sent = mockhttp.calls[-1].headers.get("Authorization")
+    assert sent == "Bearer " + TOKEN, "the Authorization header should be 'Bearer <token>', it was %r" % (sent,)
+===BUG===
+summary: the Authorization header has the token but not the "Bearer " scheme
+runtime: The request goes out with "Authorization: t0ken-123". The API expects "Bearer t0ken-123", answers 401, and raise_for_status() raises requests.HTTPError: 401 Client Error: Unauthorized.
+explain: The header's value is a scheme, a space, then the credentials. For a bearer token that is "Bearer " + token.
+---find---
+    resp = requests.get(API + "/me", headers={"Authorization": token})
+---replace---
+    resp = requests.get(API + "/me", headers={"Authorization": "Bearer " + token})
+===END===

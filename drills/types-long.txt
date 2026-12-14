@@ -1,0 +1,349 @@
+===META===
+topic: types
+level: long
+try: parse_row(ROWS[1])
+===TITLE===
+Weekly timesheet import
+===TASK===
+weekly_report() should turn the all-strings timesheet export into correct hours, pay and rankings for the six employees.
+===SETUP===
+ROWS = [
+    {"emp_id": "7", "name": "Ana Ruiz", "hours": "38.5", "rate": "22", "overtime": "2", "bonus": None, "dept": "ops"},
+    {"emp_id": "12", "name": "Ben Ode", "hours": "40", "rate": "25.5", "overtime": "0", "bonus": "150", "dept": "ops"},
+    {"emp_id": "3", "name": "Cleo Park", "hours": "", "rate": "30", "overtime": "", "bonus": "", "dept": "eng"},
+    {"emp_id": "105", "name": "Dev Shah", "hours": "36", "rate": "28", "overtime": "5", "bonus": "0", "dept": "eng"},
+    {"emp_id": "21", "name": "Eli Voss", "hours": "20", "rate": "19", "overtime": None, "bonus": "75", "dept": "support"},
+    {"emp_id": "9", "name": "Fay Wu", "hours": "40", "rate": "31", "overtime": "10", "bonus": None, "dept": "eng"},
+]
+
+
+def reset():
+    pass
+
+
+def get_timesheets():
+    return [dict(row) for row in ROWS]
+===CODE===
+"""Import the weekly timesheet export and compute pay.
+
+Every field in the export is a string, or None when the cell was empty,
+so rows are parsed into real numbers before any arithmetic is done.
+"""
+
+OVERTIME_MULTIPLIER = 1.5
+FULL_TIME_HOURS = 40
+
+
+def to_number(value):
+    """Convert a cell to a float. None and "" count as 0.0."""
+    if value is None or value == "":
+        return 0.0
+    return float(value)
+
+
+def parse_row(row):
+    """Return a timesheet entry with real types:
+
+    {"emp_id": int, "name": str, "dept": str, "hours": float,
+     "rate": float, "overtime": float, "bonus": float}
+    """
+    return {
+        "emp_id": int(row["emp_id"]),
+        "name": row["name"],
+        "dept": row["dept"],
+        "hours": to_number(row["hours"]),
+        "rate": to_number(row["rate"]),
+        "overtime": to_number(row["overtime"]),
+        "bonus": row["bonus"] or 0.0,
+    }
+
+
+def load_entries():
+    """Return every timesheet row as a parsed entry, sorted by employee id."""
+    entries = [parse_row(row) for row in get_timesheets()]
+    return sorted(entries, key=lambda entry: entry["emp_id"])
+
+
+def find_employee(entries, emp_id):
+    """Return the entry for that employee id, or None if there is none."""
+    for entry in entries:
+        if entry["emp_id"] == emp_id:
+            return entry
+    return None
+
+
+def rate_of(entries, emp_id):
+    """Return the employee's hourly rate, or None when there is no such employee."""
+    return find_employee(entries, emp_id)["rate"]
+
+
+def as_list(value):
+    """Return value as a list.
+
+    A list or tuple is returned as a list. Any other value, such as a
+    single department name, is wrapped: as_list("eng") is ["eng"].
+    """
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return list(value)
+
+
+def dept_members(entries, depts):
+    """Return the names of the employees in the given department(s).
+
+    depts may be one department name or a list of names.
+    """
+    wanted = as_list(depts)
+    return [entry["name"] for entry in entries if entry["dept"] in wanted]
+
+
+def total_hours(entries):
+    """Return the total regular hours as a float. Half hours count."""
+    return float(sum(int(entry["hours"]) for entry in entries))
+
+
+def hours_by_dept(entries):
+    """Return a dict mapping department to its total regular hours."""
+    hours = {}
+    for entry in entries:
+        hours[entry["dept"]] = hours.get(entry["dept"], 0.0) + entry["hours"]
+    return hours
+
+
+def is_full_time(entry):
+    """True when the entry shows exactly FULL_TIME_HOURS regular hours."""
+    return entry["hours"] == "40"
+
+
+def full_timers(entries):
+    """Return the names of the full-time employees."""
+    return [entry["name"] for entry in entries if is_full_time(entry)]
+
+
+def average_rate(entries):
+    """Return the mean hourly rate, or 0.0 when there are no entries."""
+    if not entries:
+        return 0.0
+    return sum(entry["rate"] for entry in entries) / len(entries)
+
+
+def overtime_pay(entry):
+    """Return the pay for overtime hours, at OVERTIME_MULTIPLIER times the rate."""
+    return entry["overtime"] * entry["rate"] * OVERTIME_MULTIPLIER
+
+
+def overtime_total(entries):
+    """Return the total overtime hours across all entries."""
+    return sum(entry["overtime"] for entry in entries)
+
+
+def gross_pay(entry):
+    """Return regular pay plus overtime pay plus bonus, rounded to cents."""
+    regular = entry["hours"] * entry["rate"]
+    return round(regular + overtime_pay(entry) + entry["bonus"], 2)
+
+
+def payroll_total(entries):
+    """Return the sum of gross pay over all entries, rounded to cents."""
+    return round(sum(gross_pay(entry) for entry in entries), 2)
+
+
+def top_earners(entries, n):
+    """Return the names of the n highest-paid employees, highest first."""
+    ranked = sorted(entries, key=gross_pay)
+    return [entry["name"] for entry in ranked[:n]]
+
+
+def pay_by_dept(entries):
+    """Return a dict mapping department to the total gross pay of its staff."""
+    totals = {}
+    for entry in entries:
+        totals[entry["dept"]] = round(totals.get(entry["dept"], 0.0) + gross_pay(entry), 2)
+    return totals
+
+
+def missing_hours(entries):
+    """Return the names of employees whose timesheet shows no hours at all."""
+    return [entry["name"] for entry in entries if entry["hours"] == 0]
+
+
+def needs_review(entries, overtime_limit=8):
+    """Return the names whose timesheet needs a manager's review.
+
+    That is anyone with no hours at all, or with more overtime hours than
+    overtime_limit.
+    """
+    flagged = []
+    for entry in entries:
+        if entry["hours"] == 0 or entry["overtime"] > overtime_limit:
+            flagged.append(entry["name"])
+    return flagged
+
+
+def employee_code(entry):
+    """Return the badge code: department, a dash and the id padded to 4 digits."""
+    return "%s-%04d" % (entry["dept"], entry["emp_id"])
+
+
+def format_money(amount):
+    """Return an amount as text with thousands separators: 5461.0 -> "5,461.00"."""
+    return "{:,.2f}".format(amount)
+
+
+def payslip(entry):
+    """Return the lines of a simple payslip for one entry."""
+    return [
+        "%s  %s" % (employee_code(entry), entry["name"]),
+        "  hours %.1f at %.2f" % (entry["hours"], entry["rate"]),
+        "  overtime %.1f h, bonus %.2f" % (entry["overtime"], entry["bonus"]),
+        "  gross %s" % format_money(gross_pay(entry)),
+    ]
+
+
+def weekly_report():
+    """Return the headline figures for the week as a dict."""
+    entries = load_entries()
+    return {
+        "staff": len(entries),
+        "hours": total_hours(entries),
+        "overtime": overtime_total(entries),
+        "full_time": full_timers(entries),
+        "missing": missing_hours(entries),
+        "review": needs_review(entries),
+        "payroll": payroll_total(entries),
+        "by_dept": pay_by_dept(entries),
+        "top": top_earners(entries, 2),
+    }
+
+
+if __name__ == "__main__":
+    entries = load_entries()
+    print("ids:", [entry["emp_id"] for entry in entries])
+    print("total hours:", total_hours(entries), "| average rate:", round(average_rate(entries), 2))
+    print("full time:", full_timers(entries))
+    print("eng:", dept_members(entries, "eng"), "| ops and support:", dept_members(entries, ["ops", "support"]))
+    print("rate of 12:", rate_of(entries, 12))
+    print("\n".join(payslip(entries[0])))
+    report = weekly_report()
+    print("payroll:", format_money(report["payroll"]), report["by_dept"])
+    print("top earners:", report["top"], "| review:", report["review"])
+    print("rate of 999:", rate_of(entries, 999))
+===HELPERS===
+get_timesheets() -> list of rows
+    Six rows from the fake HR export. Every value is a string or None, for example
+    {"emp_id": "12", "name": "Ben Ode", "hours": "40", "rate": "25.5", "overtime": "0", "bonus": "150", "dept": "ops"}.
+    Empty cells arrive as "" or None: look at the rows for Cleo Park (ROWS[2]) and Ana Ruiz (ROWS[0]).
+ROWS
+    The same six rows as the server stores them. Try parse_row(ROWS[1]) and type(...) on its values.
+===TESTS===
+def test_parse_row_types():
+    entry = parse_row(ROWS[1])
+    assert entry["bonus"] == 150.0 and isinstance(entry["bonus"], float), "bonus should be the float 150.0, got %r" % (entry["bonus"],)
+    assert parse_row(ROWS[0])["bonus"] == 0.0 and parse_row(ROWS[2])["hours"] == 0.0 and parse_row(ROWS[2])["emp_id"] == 3, "empty cells should become 0.0 and ids ints"
+
+
+def test_gross_pay():
+    entries = load_entries()
+    assert gross_pay(find_employee(entries, 12)) == 1170.0, "Ben Ode: 40 h at 25.50 plus a 150 bonus is 1170.00"
+    assert gross_pay(find_employee(entries, 7)) == 913.0, "Ana Ruiz: 38.5 h at 22 plus 2 h overtime is 913.00"
+
+
+def test_rate_of():
+    entries = load_entries()
+    assert rate_of(entries, 12) == 25.5, "employee 12 is on 25.50 an hour"
+    assert rate_of(entries, 999) is None, "an unknown id should give None"
+
+
+def test_as_list():
+    assert as_list("eng") == ["eng"], 'as_list("eng") should be ["eng"], got %r' % (as_list("eng"),)
+    assert as_list(["ops", "eng"]) == ["ops", "eng"] and as_list(("a",)) == ["a"], "lists and tuples should come back as lists"
+
+
+def test_dept_members():
+    entries = load_entries()
+    assert dept_members(entries, "eng") == ["Cleo Park", "Fay Wu", "Dev Shah"], "eng members are off: %r" % (dept_members(entries, "eng"),)
+    assert dept_members(entries, ["ops", "support"]) == ["Ana Ruiz", "Ben Ode", "Eli Voss"], "ops and support members are off"
+
+
+def test_total_hours():
+    assert total_hours(load_entries()) == 174.5, "the hours add up to 174.5, got %r" % (total_hours(load_entries()),)
+
+
+def test_full_timers():
+    assert full_timers(load_entries()) == ["Fay Wu", "Ben Ode"], "Fay Wu and Ben Ode worked exactly 40 hours, got %r" % (full_timers(load_entries()),)
+
+
+def test_top_earners():
+    assert top_earners(load_entries(), 2) == ["Fay Wu", "Dev Shah"], "the two highest paid are Fay Wu then Dev Shah, got %r" % (top_earners(load_entries(), 2),)
+
+
+def test_weekly_report():
+    report = weekly_report()
+    assert report["payroll"] == 5461.0 and report["by_dept"] == {"eng": 2923.0, "ops": 2083.0, "support": 455.0}, "payroll figures are off: %r" % ((report["payroll"], report["by_dept"]),)
+    assert report["missing"] == ["Cleo Park"] and report["review"] == ["Cleo Park", "Fay Wu"] and report["staff"] == 6 and report["overtime"] == 17.0, "missing, review, staff or overtime is off"
+
+
+def test_codes_and_payslip():
+    entry = find_employee(load_entries(), 7)
+    assert employee_code(entry) == "ops-0007" and payslip(entry)[-1] == "  gross 913.00" and format_money(5461.0) == "5,461.00", "badge code, payslip or money format is off"
+===REVIEW===
+purpose: A timesheet importer: it converts an all-strings export into numbers, then computes hours, overtime, pay and rankings per employee and department.
+better: Convert every field to its real type in parse_row and reject bad rows there, so no later function sees a string where a number belongs.
+better: Add type hints and run a type checker; most of these bugs are visible to one.
+better: Use Decimal (or integer cents) for pay rather than floats.
+===BUG===
+type: types
+summary: bonus is left as the raw string
+runtime: row["bonus"] or 0.0 only replaces None and "". Ben Ode's "150" stays a str, so gross_pay computes float + float + "150" and raises TypeError: unsupported operand type(s) for +: 'float' and 'str'.
+explain: or does not convert anything; it just picks the first truthy value. The cell has to go through to_number like the other numeric columns.
+---find---
+        "bonus": row["bonus"] or 0.0,
+---replace---
+        "bonus": to_number(row["bonus"]),
+===BUG===
+type: types
+summary: subscripts the None that find_employee returns
+runtime: rate_of(entries, 999) calls find_employee, which returns None for an unknown id, and then None["rate"] raises TypeError: 'NoneType' object is not subscriptable. The docstring promises None instead.
+explain: A function that can return None hands the problem to its caller. The result has to be checked before it is indexed.
+---find---
+    return find_employee(entries, emp_id)["rate"]
+---replace---
+    entry = find_employee(entries, emp_id)
+    return entry["rate"] if entry is not None else None
+===BUG===
+type: types
+summary: list() on a string splits it into characters
+runtime: as_list("eng") returns ['e', 'n', 'g']. dept_members then looks for departments named "e", "n" or "g", finds none, and returns [] for any single department name. No exception.
+explain: list(x) iterates x, and a string iterates as its characters. Wrapping one value in a list is [value].
+---find---
+    return list(value)
+---replace---
+    return [value]
+===BUG===
+type: types
+summary: int() truncates the half hours
+runtime: int(38.5) is 38, so Ana Ruiz's half hour is dropped and the total comes out as 174.0 instead of 174.5. No exception.
+explain: int() cuts off the fraction. The hours are already floats after parsing, so they can be summed as they are.
+---find---
+    return float(sum(int(entry["hours"]) for entry in entries))
+---replace---
+    return float(sum(entry["hours"] for entry in entries))
+===BUG===
+type: types
+summary: compares a float with a string
+runtime: After parsing, hours is the float 40.0. 40.0 == "40" is False in Python, with no error, so is_full_time is False for everyone and the full-time list is empty.
+explain: A number never equals a string. The comparison should be against the number, FULL_TIME_HOURS.
+---find---
+    return entry["hours"] == "40"
+---replace---
+    return entry["hours"] == FULL_TIME_HOURS
+===BUG===
+type: docstring_contract
+summary: sorts lowest paid first
+runtime: sorted() is ascending by default, so ranked starts with the lowest gross pay. top_earners(entries, 2) returns Cleo Park (0.00) and Eli Voss (455.00), the two lowest paid. No exception.
+explain: The docstring says highest first, which needs reverse=True.
+---find---
+    ranked = sorted(entries, key=gross_pay)
+---replace---
+    ranked = sorted(entries, key=gross_pay, reverse=True)
+===END===

@@ -1,0 +1,70 @@
+===META===
+topic: batching
+level: drill
+try: check_emails(EMAILS[3:6])
+===TITLE===
+Find the invalid addresses
+===TASK===
+invalid_emails(emails) should check the addresses three at a time and return exactly the ones the checker rejects.
+===SETUP===
+EMAILS = ["ana@x.test", "ben@x.test", "chloe@x.test", "dev@x.test", "eli-at-x.test", "fay@x.test", "gus@x.test", "hal@"]
+CALLS = []
+
+
+def reset():
+    CALLS.clear()
+
+
+def check_emails(batch):
+    if not batch or len(batch) > 3:
+        raise ValueError("check_emails takes 1 to 3 addresses, got %d" % len(batch))
+    CALLS.append(list(batch))
+    return ["@" in address and not address.endswith("@") for address in batch]
+===CODE===
+def invalid_emails(emails, size=3):
+    """Return the addresses the checker rejects, in their original order.
+
+    check_emails(batch) takes at most 3 addresses and returns one True or
+    False per address, in the same order as the batch.
+    """
+    bad = []
+    for start in range(0, len(emails), size):
+        results = check_emails(emails[start:start + size])
+        for i, ok in enumerate(results):
+            if not ok:
+                bad.append(emails[i])
+    return bad
+
+
+if __name__ == "__main__":
+    print("rejected:", invalid_emails(EMAILS))
+    print("batches checked:", CALLS)
+===HELPERS===
+check_emails(batch) -> [True, False, ...]
+    Fake validation API. Takes 1 to 3 addresses and returns one flag per address in the same order: True for a
+    usable address, False for a broken one. Anything else raises ValueError.
+EMAILS
+    Eight sample addresses. Two are broken: "eli-at-x.test" (position 4) and "hal@" (position 7).
+CALLS
+    Every batch the checker has received, in order.
+===TESTS===
+def test_reports_the_broken_addresses():
+    got = invalid_emails(EMAILS)
+    assert got == ["eli-at-x.test", "hal@"], "expected the two broken addresses, got %r" % (got,)
+
+
+def test_first_batch_only():
+    assert invalid_emails(["bad", "ok@x.test"]) == ["bad"], "a single batch should work too"
+
+
+def test_all_valid():
+    assert invalid_emails(EMAILS[:4]) == [], "four good addresses should give []"
+===BUG===
+summary: uses the position inside the batch as an index into the whole list
+runtime: i restarts at 0 for every batch. The broken address in the second batch sits at batch position 1, so the code appends emails[1], which is "ben@x.test" from the first batch. The same happens in the third batch. The function returns ["ben@x.test", "ben@x.test"]: two good addresses named, both broken ones missed. No exception.
+explain: A position inside a batch has to be shifted by where the batch starts: emails[start + i].
+---find---
+                bad.append(emails[i])
+---replace---
+                bad.append(emails[start + i])
+===END===

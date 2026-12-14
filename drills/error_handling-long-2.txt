@@ -1,0 +1,452 @@
+===META===
+topic: error_handling
+level: long
+try: import_rows(get_rows()[:3])
+===TITLE===
+Order import with stock and payment
+===TASK===
+import_rows() should import the good rows, report every bad one by row or order, and never leave stock reserved or an order saved for something that failed the checks.
+===SETUP===
+MAX_QTY = 10
+DECLINED = {"dee"}
+STOCK = {}
+ORDERS = {}
+CHARGES = []
+LOG = []
+_START = {"A1": 5, "B2": 0, "C3": 2, "D4": 20}
+ROWS = [
+    {"id": "o-1", "customer": "ana", "sku": "A1", "qty": "2", "price": "9.99"},
+    {"id": "o-2", "customer": "ben", "sku": "B2", "qty": "1", "price": "5.00"},
+    {"id": "o-3", "customer": "dee", "sku": "C3", "qty": "2", "price": "20.00"},
+    {"id": "o-4", "customer": "eli", "sku": "D4", "qty": "abc", "price": "1.00"},
+    {"id": "o-1", "customer": "fay", "sku": "D4", "qty": "1", "price": "1.00"},
+    {"id": "o-6", "customer": "gus", "sku": "D4", "qty": "0", "price": "1.00"},
+    {"id": "o-7", "customer": "hal", "sku": "D4", "qty": "11", "price": "1.00"},
+    {"id": "o-8", "customer": "ivy", "sku": "ZZ", "qty": "1", "price": "3.00"},
+    {"id": "o-9", "customer": "jo", "sku": "C3", "qty": "2", "price": "20.00"},
+    {"id": "o-10", "customer": "kim", "sku": "A1", "price": "9.99"},
+]
+
+
+def reset():
+    STOCK.clear()
+    STOCK.update(_START)
+    ORDERS.clear()
+    CHARGES.clear()
+    LOG.clear()
+
+
+def get_rows():
+    return [dict(row) for row in ROWS]
+
+
+def reserve(sku, qty):
+    if sku not in STOCK:
+        raise LookupError("unknown sku: %s" % sku)
+    if STOCK[sku] < qty:
+        raise ValueError("only %d of %s left" % (STOCK[sku], sku))
+    STOCK[sku] -= qty
+
+
+def release(sku, qty):
+    STOCK[sku] += qty
+
+
+def charge(customer, cents):
+    if customer in DECLINED:
+        raise PermissionError("card declined for %s" % customer)
+    CHARGES.append((customer, cents))
+    return "ch_%d" % len(CHARGES)
+
+
+def save_order(order):
+    if order["id"] in ORDERS:
+        return False
+    ORDERS[order["id"]] = dict(order, status="pending")
+    return True
+
+
+def set_status(order_id, status):
+    ORDERS[order_id]["status"] = status
+
+
+def log(message):
+    LOG.append(message)
+
+
+reset()
+===CODE===
+"""Import orders from spreadsheet rows.
+
+Each row is a dict of strings. A good row becomes an order that is saved,
+has its stock reserved and is charged. Everything that can go wrong with
+one row is reported as ImportProblem, so that import_rows() can carry on
+with the next row and list the failures at the end.
+"""
+
+
+class ImportProblem(Exception):
+    """One row or order could not be imported. The message says which and why."""
+
+
+def parse_row(row_number, row):
+    """Turn one spreadsheet row into an order dict.
+
+    Returns {"id", "customer", "sku", "qty" (int), "cents" (int)}. A row
+    with a missing column, a number that does not parse, or a quantity
+    below 1 raises ImportProblem with a message that starts "row N: ".
+    """
+    try:
+        qty = int(row["qty"])
+        cents = round(float(row["price"]) * 100)
+    except (KeyError, ValueError) as error:
+        raise ImportProblem("row " + row_number + ": " + str(error))
+    if qty < 1:
+        raise ValueError("row %d: quantity must be at least 1" % row_number)
+    return {"id": row["id"], "customer": row["customer"], "sku": row["sku"], "qty": qty, "cents": cents}
+
+
+def order_total(order):
+    """Return what the order costs in cents."""
+    return order["qty"] * order["cents"]
+
+
+def check_limits(order):
+    """Raise ImportProblem when the order asks for more than MAX_QTY units."""
+    if order["qty"] > MAX_QTY:
+        raise ImportProblem("order %s: at most %d per order" % (order["id"], MAX_QTY))
+
+
+def saved_orders():
+    """Return every saved order, in the order they were saved."""
+    return list(ORDERS.values())
+
+
+def find_order(orders, order_id):
+    """Return the order with that id from a list of orders, or None when there is none."""
+    return next(order for order in orders if order["id"] == order_id)
+
+
+def order_status(order_id):
+    """Return a saved order's status, or "unknown" for an id that was never saved."""
+    order = find_order(saved_orders(), order_id)
+    return order["status"] if order else "unknown"
+
+
+def store(order):
+    """Save the order with save_order().
+
+    save_order() does not raise: it returns True when it saved the order
+    and False when it could not, for example because the id is already
+    in use. A False is reported as ImportProblem.
+    """
+    try:
+        save_order(order)
+    except Exception as error:
+        raise ImportProblem("order %s could not be saved: %s" % (order["id"], error))
+
+
+def place_order(order):
+    """Reserve the stock, then charge the customer. Returns the charge id.
+
+    reserve() raises LookupError for an unknown sku and ValueError when
+    there is not enough stock. charge() raises PermissionError when the
+    card is declined. If the charge fails, the stock that was reserved
+    for this order is released again and the PermissionError is passed on.
+    """
+    reserve(order["sku"], order["qty"])
+    charge_id = charge(order["customer"], order_total(order))
+    return charge_id
+
+
+def import_order(order):
+    """Import one parsed order and return its charge id.
+
+    The steps, in order: check the limits, save the order, then reserve
+    and charge. An order over the limit is rejected before anything is
+    saved. A saved order starts as "pending" and ends as "paid", or as
+    "failed" when stock or payment fails. Every failure is raised as
+    ImportProblem.
+    """
+    store(order)
+    check_limits(order)
+    try:
+        charge_id = place_order(order)
+    except (LookupError, ValueError, PermissionError) as error:
+        set_status(order["id"], "failed")
+        raise ImportProblem("order %s: %s" % (order["id"], error))
+    set_status(order["id"], "paid")
+    return charge_id
+
+
+def import_rows(rows):
+    """Import every row and return {"imported": [order ids], "errors": [messages]}.
+
+    Rows are numbered from 1. A row that fails adds one message to errors
+    (and to the log) and the import carries on with the next row.
+    """
+    imported = []
+    errors = []
+    for row_number, row in enumerate(rows, 1):
+        try:
+            order = parse_row(row_number, row)
+            import_order(order)
+        except ImportProblem as problem:
+            errors.append(str(problem))
+            log(str(problem))
+            continue
+        imported.append(order["id"])
+    return {"imported": imported, "errors": errors}
+
+
+def orders_with_status(status):
+    """Return the ids of the saved orders in that status, in saved order."""
+    return [order["id"] for order in saved_orders() if order["status"] == status]
+
+
+def revenue():
+    """Return the total of all charges in cents."""
+    return sum(cents for _, cents in CHARGES)
+
+
+def customers_charged():
+    """Return the customers who were charged, in charge order, no repeats."""
+    seen = []
+    for customer, _ in CHARGES:
+        if customer not in seen:
+            seen.append(customer)
+    return seen
+
+
+def units_reserved():
+    """Return {sku: units taken out of stock by paid orders}."""
+    taken = {}
+    for order in saved_orders():
+        if order["status"] == "paid":
+            taken[order["sku"]] = taken.get(order["sku"], 0) + order["qty"]
+    return taken
+
+
+def problem_rows(errors):
+    """Return the row numbers named in "row N: ..." messages, in order."""
+    numbers = []
+    for message in errors:
+        if message.startswith("row "):
+            numbers.append(int(message.split(":")[0][4:]))
+    return numbers
+
+
+def problem_orders(errors):
+    """Return the order ids named in "order X ..." messages, in order."""
+    ids = []
+    for message in errors:
+        if message.startswith("order "):
+            ids.append(message.split()[1].rstrip(":"))
+    return ids
+
+
+def summary_lines(result):
+    """Return the import result as text lines for the operator."""
+    lines = ["imported %d, failed %d" % (len(result["imported"]), len(result["errors"]))]
+    lines.append("paid: %s" % (", ".join(orders_with_status("paid")) or "none"))
+    lines.append("failed after saving: %s" % (", ".join(orders_with_status("failed")) or "none"))
+    lines.append("revenue: %.2f" % (revenue() / 100))
+    return lines
+
+
+def run_import(rows):
+    """Import the rows and return the summary dict the operator sees.
+
+    Keys: imported and errors (from import_rows), bad_rows (row numbers),
+    bad_orders (order ids), revenue (cents) and stock (the stock levels
+    after the import).
+    """
+    result = import_rows(rows)
+    return {
+        "imported": result["imported"],
+        "errors": result["errors"],
+        "bad_rows": problem_rows(result["errors"]),
+        "bad_orders": problem_orders(result["errors"]),
+        "revenue": revenue(),
+        "stock": dict(STOCK),
+    }
+
+
+if __name__ == "__main__":
+    print("first row parsed:", parse_row(1, get_rows()[0]))
+    print("status of an order nobody saved:", order_status("o-404"))
+    result = import_rows(get_rows())
+    print("imported:", result["imported"])
+    for message in result["errors"]:
+        print("  problem:", message)
+    print("\n".join(summary_lines(result)))
+    print("stock now:", STOCK)
+    print("saved orders:", {order["id"]: order["status"] for order in saved_orders()})
+===HELPERS===
+get_rows() -> list of rows
+    A fresh copy of the ten sample rows, each a dict of strings such as
+    {"id": "o-1", "customer": "ana", "sku": "A1", "qty": "2", "price": "9.99"}. Several are bad on purpose.
+reserve(sku, qty) / release(sku, qty)
+    Take units out of STOCK, or put them back. reserve raises LookupError for an unknown sku and ValueError when
+    fewer than qty are left.
+charge(customer, cents) -> "ch_1"
+    Records the charge in CHARGES. Raises PermissionError("card declined for ...") for customers in DECLINED ({"dee"}).
+save_order(order) -> True or False
+    Saves a copy of the order in ORDERS with status "pending". Returns False, without raising, when the id is taken.
+set_status(order_id, status), log(message)
+    Change a saved order's status; append a line to LOG.
+STOCK, ORDERS, CHARGES, LOG, MAX_QTY
+    Stock levels (A1 5, B2 0, C3 2, D4 20 at the start), saved orders by id, (customer, cents) charges, log lines,
+    and the most units one order may ask for (10).
+===TESTS===
+def test_parse_a_good_row():
+    assert parse_row(1, get_rows()[0]) == {"id": "o-1", "customer": "ana", "sku": "A1", "qty": 2, "cents": 999}, "row 1 is off: %r" % (parse_row(1, get_rows()[0]),)
+
+
+def test_bad_number_is_an_import_problem():
+    for number, row in ((4, get_rows()[3]), (10, get_rows()[9])):
+        try:
+            parse_row(number, row)
+        except ImportProblem as problem:
+            assert str(problem).startswith("row %d: " % number), "the message should start with the row: %s" % problem
+            continue
+        assert False, "row %d should raise ImportProblem" % number
+
+
+def test_zero_quantity_is_an_import_problem():
+    try:
+        parse_row(6, get_rows()[5])
+    except ImportProblem as problem:
+        assert str(problem) == "row 6: quantity must be at least 1", "unexpected message: %s" % problem
+        return
+    assert False, "a quantity of 0 should raise ImportProblem"
+
+
+def test_find_order_returns_none():
+    orders = [{"id": "o-1", "status": "paid"}, {"id": "o-2", "status": "failed"}]
+    assert find_order(orders, "o-2")["status"] == "failed", "o-2 is in the list"
+    assert find_order(orders, "o-9") is None and order_status("o-404") == "unknown", "a missing order should give None"
+
+
+def test_declined_card_releases_the_stock():
+    order = {"id": "o-3", "customer": "dee", "sku": "C3", "qty": 2, "cents": 2000}
+    try:
+        place_order(order)
+    except PermissionError:
+        assert STOCK["C3"] == 2, "the two reserved C3 units should be back in stock, C3 is %d" % STOCK["C3"]
+        return
+    assert False, "a declined card should raise PermissionError"
+
+
+def test_place_order_success():
+    assert place_order({"id": "o-1", "customer": "ana", "sku": "A1", "qty": 2, "cents": 999}) == "ch_1" and STOCK["A1"] == 3 and CHARGES == [("ana", 1998)], "a good order should reserve 2 and charge 1998"
+
+
+def test_store_reports_a_duplicate():
+    order = {"id": "o-1", "customer": "ana", "sku": "A1", "qty": 1, "cents": 100}
+    store(order)
+    try:
+        store(dict(order, customer="fay"))
+    except ImportProblem as problem:
+        assert "o-1" in str(problem) and ORDERS["o-1"]["customer"] == "ana", "the first order should be kept"
+        return
+    assert False, "saving a second order with the same id should raise ImportProblem"
+
+
+def test_over_limit_order_is_not_saved():
+    order = {"id": "o-7", "customer": "hal", "sku": "D4", "qty": 11, "cents": 100}
+    try:
+        import_order(order)
+    except ImportProblem:
+        assert "o-7" not in ORDERS, "an order over the limit must not be saved"
+        assert STOCK["D4"] == 20 and CHARGES == [], "nothing should be reserved or charged"
+        return
+    assert False, "11 units is over the limit and should raise ImportProblem"
+
+
+def test_import_rows_reports_everything():
+    result = import_rows(get_rows())
+    assert result["imported"] == ["o-1", "o-9"], "o-1 and o-9 should import, got %r" % (result["imported"],)
+    assert problem_rows(result["errors"]) == [4, 6, 10] and problem_orders(result["errors"]) == ["o-2", "o-3", "o-1", "o-7", "o-8"], "errors are off: %r" % (result["errors"],)
+    assert LOG == result["errors"] and len(result["errors"]) == 8, "every failure should be logged once"
+
+
+def test_state_after_the_import():
+    report = run_import(get_rows())
+    assert report["stock"] == {"A1": 3, "B2": 0, "C3": 0, "D4": 20} and report["revenue"] == 5998, "stock or revenue is off: %r" % (report,)
+    assert {o["id"]: o["status"] for o in saved_orders()} == {"o-1": "paid", "o-2": "failed", "o-3": "failed", "o-8": "failed", "o-9": "paid"}, "saved orders are off"
+    assert customers_charged() == ["ana", "jo"], "customers_charged is off: %r" % (customers_charged(),)
+    assert units_reserved() == {"A1": 2, "C3": 2} and summary_lines({"imported": ["o-1", "o-9"], "errors": [""] * 8})[0] == "imported 2, failed 8", "units_reserved or summary_lines is off"
+===REVIEW===
+purpose: An order importer: each spreadsheet row is parsed into an order, checked against a quantity limit, saved, then has stock reserved and the customer charged; failures are collected per row or order so the rest of the import carries on.
+better: Treat "save, reserve, charge" as one transaction with a single place that undoes the completed steps when a later one fails, in place of ad-hoc cleanup in each function.
+better: Give ImportProblem structured fields (row number, order id, kind) and chain the cause with "raise ... from error", so the report does not depend on parsing message strings.
+better: Make the import idempotent: a second run of the same file should skip orders that are already paid instead of reporting them as duplicates.
+better: Decide what happens when set_status or release itself fails; today that would escape as an unexpected exception and stop the import.
+===BUG===
+type: error_handling
+summary: the error message is built by adding a str and an int, which raises a new error
+runtime: For row 4 the int() call raises ValueError and control enters the except block. "row " + row_number tries to add a str and an int and raises TypeError: can only concatenate str (not "int") to str. That TypeError replaces the ImportProblem, is not caught by import_rows, and stops the whole import.
+explain: Code in an except block can fail too, and then the new error hides the original. Format the number instead of concatenating it: "row %d: %s" % (row_number, error).
+---find---
+        raise ImportProblem("row " + row_number + ": " + str(error))
+---replace---
+        raise ImportProblem("row %d: %s" % (row_number, error))
+===BUG===
+type: error_handling
+summary: raises ValueError where the caller only catches ImportProblem
+runtime: For a quantity of 0 the function raises ValueError. import_rows() catches ImportProblem only, so the ValueError passes straight through it and the import stops at row 6 with a traceback; rows 7 to 10 are never looked at.
+explain: The docstring says every bad row raises ImportProblem. An exception of another type is invisible to a handler that names ImportProblem.
+---find---
+        raise ValueError("row %d: quantity must be at least 1" % row_number)
+---replace---
+        raise ImportProblem("row %d: quantity must be at least 1" % row_number)
+===BUG===
+type: error_handling
+summary: next() without a default raises StopIteration when nothing matches
+runtime: For an id that is not in the list the generator is empty and next() raises StopIteration. order_status("o-404") therefore ends in a traceback where it should return "unknown".
+explain: next(iterator) raises when the iterator is empty. The second argument is the value to return instead: next((...), None).
+---find---
+    return next(order for order in orders if order["id"] == order_id)
+---replace---
+    return next((order for order in orders if order["id"] == order_id), None)
+===BUG===
+type: error_handling
+summary: waits for an exception from a function that reports failure by returning False
+runtime: save_order() never raises: for an id that is already taken it returns False. The try block sees no exception, so store() returns normally and the duplicate looks saved. The second o-1 row is then reserved and charged as well, and its status update lands on the first order. No error is reported.
+explain: try/except only helps with functions that raise. A function that signals failure through its return value needs that value checked: if not save_order(order): raise ImportProblem(...).
+---find---
+    try:
+        save_order(order)
+    except Exception as error:
+        raise ImportProblem("order %s could not be saved: %s" % (order["id"], error))
+---replace---
+    if not save_order(order):
+        raise ImportProblem("order %s could not be saved: the id is already in use" % order["id"])
+===BUG===
+type: error_handling
+summary: the reserved stock is not released when the charge fails
+runtime: For customer dee, reserve() takes 2 units of C3 and then charge() raises PermissionError. Nothing puts the units back, so C3 stays at 0. Order o-9, which wants those 2 units and has a good card, then fails with "only 0 of C3 left".
+explain: When a later step fails, the earlier step has to be undone before the error is passed on: catch the PermissionError, call release(), then re-raise.
+---find---
+    charge_id = charge(order["customer"], order_total(order))
+    return charge_id
+---replace---
+    try:
+        charge_id = charge(order["customer"], order_total(order))
+    except PermissionError:
+        release(order["sku"], order["qty"])
+        raise
+    return charge_id
+===BUG===
+type: error_handling
+summary: saves the order before checking it against the limit
+runtime: store() runs first, so order o-7 with 11 units is saved as "pending". check_limits() then raises ImportProblem, which is reported correctly, but the order stays in ORDERS as pending for ever. No extra exception.
+explain: Validation has to come before the first side effect. The docstring gives the order of the steps: check the limits, then save.
+---find---
+    store(order)
+    check_limits(order)
+---replace---
+    check_limits(order)
+    store(order)
+===END===

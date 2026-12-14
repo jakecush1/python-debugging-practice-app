@@ -1,0 +1,56 @@
+===META===
+topic: parsing
+level: drill
+try: LINES[1].partition("=")
+===TITLE===
+Read feature flags from a file
+===TASK===
+read_flags(lines) should return the names of all the flags that are switched on, however much white space surrounds a line.
+===SETUP===
+LINES = ["search=on\n", "  dark-mode=on\n", "beta=off\n", "export=on"]
+
+
+def reset():
+    pass
+===CODE===
+def read_flags(lines):
+    """Return the names of the flags that are switched on, in file order.
+
+    Each line is "name=on" or "name=off". Lines come straight from a
+    file, so they can have spaces in front and a newline at the end.
+    """
+    enabled = []
+    for line in lines:
+        line.strip()
+        name, _, value = line.partition("=")
+        if value == "on":
+            enabled.append(name)
+    return enabled
+
+
+if __name__ == "__main__":
+    print("switched on:", read_flags(LINES))
+===HELPERS===
+LINES
+    Sample input, as readlines() would return it: ["search=on\n", "  dark-mode=on\n", "beta=off\n", "export=on"].
+    Three flags are on. Only the last line has no newline at the end.
+===TESTS===
+def test_reads_all_enabled_flags():
+    assert read_flags(LINES) == ["search", "dark-mode", "export"], "three flags are on, got %r" % (read_flags(LINES),)
+
+
+def test_clean_lines():
+    assert read_flags(["a=on", "b=off"]) == ["a"], "lines without extra white space should work"
+
+
+def test_names_are_trimmed():
+    assert read_flags(["   padded=on   \n"]) == ["padded"], "the name should come back without spaces, got %r" % (read_flags(["   padded=on   \n"]),)
+===BUG===
+summary: the result of line.strip() is thrown away
+runtime: Strings cannot be changed in place: strip() returns a new string and leaves line as it was. The value for the first line is still "on\n", which is not equal to "on", so only the one line without a newline counts. read_flags(LINES) returns ["export"]. No exception.
+explain: String methods return their result. To use the stripped text it has to be assigned: line = line.strip().
+---find---
+        line.strip()
+---replace---
+        line = line.strip()
+===END===

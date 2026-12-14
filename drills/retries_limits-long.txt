@@ -1,0 +1,430 @@
+===META===
+topic: retries_limits
+level: long
+try: [backoff(retry) for retry in range(1, 6)]
+===TITLE===
+Geocoding client with limits and retries
+===TASK===
+Geocoder.geocode(address) should stay within 5 calls per 10 seconds, retry temporary failures up to 4 attempts with capped waits, honour Retry-After, cache answers for 5 minutes and open its circuit breaker only after 3 failed lookups in a row.
+===SETUP===
+CLOCK = [0.0]
+SLEEPS = []
+CALLS = []
+PLACES = {"1 main st": (51.5, -0.1), "2 side rd": (48.9, 2.4), "flaky st": (40.7, -74.0), "busy rd": (35.7, 139.7),
+          "slow ln": (52.5, 13.4), "down ave": (41.9, 12.5)}
+SCRIPTS = {}
+
+
+def now():
+    return CLOCK[0]
+
+
+def sleep(seconds):
+    if seconds < 0:
+        raise ValueError("sleep length must be non-negative")
+    SLEEPS.append(seconds)
+    CLOCK[0] += seconds
+    if len(SLEEPS) > 200:
+        raise RuntimeError("sleep() called more than 200 times (infinite loop?)")
+
+
+def reset():
+    CLOCK[0] = 0.0
+    del SLEEPS[:], CALLS[:]
+    SCRIPTS.clear()
+    SCRIPTS.update({"flaky st": [500, 500], "busy rd": [429], "slow ln": [500, 500, 500], "down ave": [500] * 4})
+
+
+def api_geocode(address):
+    CALLS.append((CLOCK[0], address))
+    if len(CALLS) > 300:
+        raise RuntimeError("api_geocode called more than 300 times (infinite loop?)")
+    key = address.strip().lower()
+    if SCRIPTS.get(key):
+        status = SCRIPTS[key].pop(0)
+        return {"status": status, "body": None, "headers": {"Retry-After": "3"} if status == 429 else {}}
+    if key in PLACES:
+        return {"status": 200, "body": {"lat": PLACES[key][0], "lon": PLACES[key][1]}, "headers": {}}
+    return {"status": 404, "body": None, "headers": {}}
+
+
+reset()
+===CODE===
+"""A client for a geocoding API that has a rate limit.
+
+api_geocode(address) answers with a dict {"status", "body", "headers"}:
+  200  found; body is {"lat": ..., "lon": ...}
+  404  no such address
+  429  too many calls; headers["Retry-After"] is the number of seconds to wait
+  500  a temporary failure that is worth another attempt
+The API allows RATE_LIMIT calls in any WINDOW seconds. now() and
+sleep(seconds) are the clock: sleep() does not really wait, it moves the
+fake clock forward.
+"""
+
+RATE_LIMIT = 5
+WINDOW = 10
+MAX_ATTEMPTS = 4
+BASE_DELAY = 1
+MAX_DELAY = 3
+CACHE_TTL = 300
+MISSING = object()
+
+
+class ApiDown(Exception):
+    """The API kept failing, or the circuit breaker is open."""
+
+
+def normalise(address):
+    """Return an address as a cache key: lower case, with single spaces and no space at the ends."""
+    return " ".join(address.lower().split())
+
+
+def backoff(retry):
+    """Return the wait before a retry: 1, 2, 4 ... seconds for retry 1, 2, 3 ..., but never more than MAX_DELAY."""
+    return BASE_DELAY * 2 ** (retry - 1)
+
+
+def retry_delay(response, retry):
+    """Return how many seconds to wait after a failed response, as a number.
+
+    A 429 names the wait in its Retry-After header; anything else uses backoff().
+    """
+    if response["status"] == 429:
+        return response["headers"]["Retry-After"]
+    return backoff(retry)
+
+
+class WindowLimiter:
+    """Allows at most `limit` calls in any `window` seconds."""
+
+    def __init__(self, limit=RATE_LIMIT, window=WINDOW):
+        self.limit, self.window, self.stamps = limit, window, []
+
+    def wait_time(self):
+        """Return how long the next call has to wait; 0 when it may go now."""
+        cutoff = now() - self.window
+        self.stamps = [stamp for stamp in self.stamps if stamp > cutoff]
+        if len(self.stamps) < self.limit:
+            return 0
+        return self.stamps[0] + self.window - now()
+
+    def acquire(self):
+        """Wait until a call is allowed, and record the time at which it goes out."""
+        delay = self.wait_time()
+        self.stamps.append(now())
+        if delay > 0:
+            sleep(delay)
+
+    def recent(self):
+        """Return how many recorded calls fall in the current window."""
+        return sum(1 for stamp in self.stamps if stamp > now() - self.window)
+
+
+class Breaker:
+    """A circuit breaker: after `threshold` failures in a row it opens for `cooldown` seconds.
+
+    While it is open, allow() is False and no call should be made. A
+    success starts the count of failures again from zero.
+    """
+
+    def __init__(self, threshold=3, cooldown=60):
+        self.threshold, self.cooldown = threshold, cooldown
+        self.failures, self.opened_at = 0, None
+
+    def allow(self):
+        """True when a call may be made now. An open breaker closes again once the cooldown is over."""
+        if self.opened_at is None:
+            return True
+        if now() - self.opened_at >= self.cooldown:
+            self.opened_at, self.failures = None, 0
+            return True
+        return False
+
+    def record(self, ok):
+        """Note the outcome of a lookup: ok is True for an answer, False for a failure."""
+        if ok:
+            return
+        self.failures += 1
+        if self.failures >= self.threshold:
+            self.opened_at = now()
+
+
+class Geocoder:
+    """Looks up addresses with a cache, a rate limiter, retries and a circuit breaker."""
+
+    def __init__(self):
+        self.cache, self.limiter, self.breaker = {}, WindowLimiter(), Breaker()
+
+    def _cached(self, key):
+        """Return the cached value for a key, or MISSING when there is none or it is older than CACHE_TTL."""
+        entry = self.cache.get(key)
+        if entry is not None and now() - entry["at"] > CACHE_TTL:
+            return entry["value"]
+        return MISSING
+
+    def _call(self, address):
+        """Ask the API and return the body, or None for a 404.
+
+        Makes at most MAX_ATTEMPTS attempts, waiting retry_delay() between
+        them, and raises ApiDown when every attempt failed.
+        """
+        for attempt in range(1, MAX_ATTEMPTS):
+            self.limiter.acquire()
+            response = api_geocode(address)
+            if response["status"] == 200:
+                return response["body"]
+            if response["status"] == 404:
+                return None
+            if attempt < MAX_ATTEMPTS:
+                sleep(retry_delay(response, attempt))
+        raise ApiDown("no answer for %r after %d attempts" % (address, MAX_ATTEMPTS))
+
+    def geocode(self, address):
+        """Return (lat, lon) for an address, or None when the API does not know it.
+
+        Answers, including "not known", are cached for CACHE_TTL seconds.
+        A temporary failure raises ApiDown and is not cached. While the
+        circuit breaker is open, ApiDown is raised without calling the API.
+        """
+        key = normalise(address)
+        cached = self._cached(key)
+        if cached is not MISSING:
+            return cached
+        if not self.breaker.allow():
+            raise ApiDown("circuit open")
+        try:
+            body = self._call(address)
+        except ApiDown:
+            self.breaker.record(False)
+            body = None
+        else:
+            self.breaker.record(True)
+        value = (body["lat"], body["lon"]) if body else None
+        self.cache[key] = {"value": value, "at": now()}
+        return value
+
+    def geocode_many(self, addresses):
+        """Look up several addresses. Returns {address: (lat, lon), None, or "unavailable"}."""
+        results = {}
+        for address in addresses:
+            try:
+                results[address] = self.geocode(address)
+            except ApiDown:
+                results[address] = "unavailable"
+        return results
+
+    def forget(self, address):
+        """Remove one address from the cache. Returns True when it was cached."""
+        return self.cache.pop(normalise(address), None) is not None
+
+    def purge_expired(self):
+        """Drop the cache entries older than CACHE_TTL and return how many were dropped."""
+        old = [key for key, entry in self.cache.items() if now() - entry["at"] > CACHE_TTL]
+        for key in old:
+            del self.cache[key]
+        return len(old)
+
+    def stats(self):
+        """Return {"cached", "recent_calls", "breaker_open"} for monitoring."""
+        return {"cached": len(self.cache), "recent_calls": self.limiter.recent(), "breaker_open": not self.breaker.allow()}
+
+
+def format_point(point):
+    """Return a (lat, lon) pair as text such as "51.5000, -0.1000", or "unknown" for None."""
+    return "unknown" if point is None else "%.4f, %.4f" % point
+
+
+def bounding_box(points):
+    """Return ((min lat, min lon), (max lat, max lon)) for some points, or None when there are none."""
+    if not points:
+        return None
+    return ((min(lat for lat, _ in points), min(lon for _, lon in points)),
+            (max(lat for lat, _ in points), max(lon for _, lon in points)))
+
+
+if __name__ == "__main__":
+    print("backoff:", [backoff(retry) for retry in range(1, 6)])
+    limiter, times = WindowLimiter(), []
+    for _ in range(12):
+        limiter.acquire()
+        times.append(now())
+    print("12 limited calls went out at:", times)
+    reset()  # start the fake clock and the fake API again
+    geo = Geocoder()
+    print("1 main st:", format_point(geo.geocode("1 Main St")), "| again:", format_point(geo.geocode("1 main st")), "| API calls:", len(CALLS))
+    print("slow ln:", geo.geocode("slow ln"), "after waits of", SLEEPS)
+    print(geo.geocode_many(["busy rd", "down ave", "nowhere"]))
+===HELPERS===
+api_geocode(address) -> {"status", "body", "headers"}
+    The fake API. It knows six addresses (PLACES). Some misbehave first: "flaky st" fails with 500 twice, "slow ln"
+    three times, "down ave" four times, and "busy rd" answers 429 once with Retry-After "3". Anything else is a 404.
+now(), sleep(seconds)
+    The fake clock. sleep() returns at once, moves now() forward and adds the length to SLEEPS.
+CALLS, SLEEPS
+    Every API call as (time, address), and every sleep length, since the last reset().
+SCRIPTS
+    The failures still to come, per address, for example {"flaky st": [500, 500]}. You can add your own.
+reset()
+    Puts the clock back to 0, empties CALLS and SLEEPS and reloads SCRIPTS.
+===TESTS===
+def _raises(kind, call, *args):
+    try:
+        call(*args)
+    except kind:
+        return True
+    return False
+
+
+def test_backoff_is_capped():
+    assert [backoff(retry) for retry in range(1, 6)] == [1, 2, 3, 3, 3], "waits double from 1 and stop growing at MAX_DELAY, got %r" % ([backoff(retry) for retry in range(1, 6)],)
+
+
+def test_limiter_keeps_to_five_calls_per_window():
+    limiter, times = WindowLimiter(), []
+    for _ in range(12):
+        limiter.acquire()
+        times.append(now())
+    worst = max(sum(1 for other in times if 0 <= other - start < 10) for start in times)
+    assert worst <= 5, "at most 5 calls may go out in any 10 seconds, but %d did: %r" % (worst, times)
+    assert times == [0, 0, 0, 0, 0, 10, 10, 10, 10, 10, 20, 20], "call times are off: %r" % (times,)
+
+
+def test_retry_after_is_honoured():
+    geo = Geocoder()
+    assert geo.geocode("busy rd") == (35.7, 139.7), "the lookup should succeed after the 429"
+    assert SLEEPS == [3] and len(CALLS) == 2, "one wait of 3 seconds, as Retry-After says; got waits %r" % (SLEEPS,)
+
+
+def test_four_attempts_before_giving_up():
+    geo = Geocoder()
+    assert geo.geocode("slow ln") == (52.5, 13.4), "slow ln answers on the 4th attempt"
+    assert len(CALLS) == 4 and SLEEPS == [1, 2, 3], "4 calls with waits of 1, 2 and 3 seconds; got %d calls and waits %r" % (len(CALLS), SLEEPS)
+
+
+def test_temporary_failure_raises_and_is_not_cached():
+    geo = Geocoder()
+    assert _raises(ApiDown, geo.geocode, "down ave"), "four failed attempts should raise ApiDown"
+    assert len(CALLS) == 4 and SLEEPS == [1, 2, 3], "4 attempts and no wait after the last one; got %d calls and waits %r" % (len(CALLS), SLEEPS)
+    assert geo.geocode("down ave") == (41.9, 12.5), "once the API is back the address should be found, got %r" % (geo.geocode("down ave"),)
+
+
+def test_cache_uses_fresh_answers_and_drops_old_ones():
+    geo = Geocoder()
+    assert geo.geocode("1 Main St") == (51.5, -0.1) and geo.geocode(" 1 MAIN ST ") == (51.5, -0.1), "1 main st should be found"
+    assert len(CALLS) == 1, "the second lookup within 5 minutes should come from the cache, but the API was called %d times" % (len(CALLS),)
+    assert geo.geocode("nowhere") is None and geo.geocode("nowhere") is None and len(CALLS) == 2, "an unknown address is cached as None"
+    sleep(301)
+    assert geo.geocode("1 main st") == (51.5, -0.1) and len(CALLS) == 3, "after 5 minutes the answer has to be fetched again; API calls: %d" % (len(CALLS),)
+
+
+def test_breaker_counts_failures_in_a_row():
+    breaker = Breaker(threshold=3, cooldown=60)
+    for ok in (False, False, True, False):
+        breaker.record(ok)
+    assert breaker.allow(), "two failures, a success and one failure are not three failures in a row"
+    breaker.record(False)
+    breaker.record(False)
+    assert not breaker.allow(), "three failures in a row open the breaker"
+    sleep(60)
+    assert breaker.allow() and breaker.failures == 0, "the breaker closes again after the cooldown"
+
+
+def test_breaker_in_the_client():
+    geo = Geocoder()
+    for good in ("1 main st", "2 side rd", "flaky st"):
+        SCRIPTS["down ave"] = [500] * 4
+        assert _raises(ApiDown, geo.geocode, "down ave"), "down ave should fail"
+        assert geo.geocode(good) == PLACES[good], "%s should be found" % good
+    assert not geo.stats()["breaker_open"], "failures separated by successes must not open the breaker"
+    for _ in range(3):
+        SCRIPTS["down ave"] = [500] * 4
+        assert _raises(ApiDown, geo.geocode, "down ave")
+    calls_before = len(CALLS)
+    assert _raises(ApiDown, geo.geocode, "2 side rd  x") and len(CALLS) == calls_before, "with the breaker open no call should be made"
+
+
+def test_many_and_small_helpers():
+    geo = Geocoder()
+    assert geo.geocode_many(["1 main st", "nowhere", "down ave"]) == {"1 main st": (51.5, -0.1), "nowhere": None, "down ave": "unavailable"}, "geocode_many is off: %r" % (geo.geocode_many(["1 main st"]),)
+    assert geo.stats()["cached"] == 2 and geo.purge_expired() == 0 and not geo.forget("2 side rd"), "two answers are cached and none is old yet"
+    sleep(301)
+    assert geo.forget(" 1 Main  St") and geo.purge_expired() == 1 and geo.stats()["cached"] == 0, "forget() removes one entry and the other is older than 5 minutes now"
+    assert normalise("  1  Main ST ") == "1 main st" and format_point((51.5, -0.1)) == "51.5000, -0.1000" and format_point(None) == "unknown", "normalise or format_point is off"
+    assert bounding_box([(1, 5), (3, 2)]) == ((1, 2), (3, 5)) and bounding_box([]) is None and retry_delay({"status": 500, "headers": {}}, 2) == 2, "bounding_box or retry_delay is off"
+===REVIEW===
+purpose: A client for a rate-limited geocoding API. It caches answers for five minutes, keeps its own calls within the API's limit, retries temporary failures with capped waits, honours Retry-After, and stops calling for a while when lookups keep failing.
+better: Separate the policies (limiter, retry schedule, breaker, cache) from the HTTP call so that each can be tested alone with a fake clock, as the limiter and breaker already can.
+better: Add jitter to the backoff and a total time budget per lookup, so many clients that fail together do not all retry at the same moments or wait without bound.
+better: Count and log what happens (cache hits, retries, breaker openings); without numbers a client like this hides an unhealthy API until it fails completely.
+===BUG===
+type: retries_limits
+summary: the wait between retries is never capped at MAX_DELAY
+runtime: backoff() keeps doubling: 1, 2, 4, 8, 16. The docstring caps the wait at MAX_DELAY, which is 3, so the third retry waits 4 seconds where 3 is allowed and later ones wait longer and longer. No exception.
+explain: Exponential backoff needs a ceiling: min(MAX_DELAY, BASE_DELAY * 2 ** (retry - 1)).
+---find---
+    return BASE_DELAY * 2 ** (retry - 1)
+---replace---
+    return min(MAX_DELAY, BASE_DELAY * 2 ** (retry - 1))
+===BUG===
+type: types
+summary: Retry-After is passed on as the text the header holds
+runtime: Header values are strings, so retry_delay() returns "3". sleep("3") then fails on its first comparison with TypeError: '<' not supported between instances of 'str' and 'int'. Every lookup that meets a 429 crashes.
+explain: The docstring promises a number. Convert the header before using it: float(response["headers"]["Retry-After"]).
+---find---
+        return response["headers"]["Retry-After"]
+---replace---
+        return float(response["headers"]["Retry-After"])
+===BUG===
+type: retries_limits
+summary: the limiter records a waiting call at the time it asked, not the time it went out
+runtime: The sixth call asks at second 0, is told to wait 10 seconds, and is recorded with stamp 0 before the sleep. At second 10 the limiter therefore sees no recent calls at all and lets five more through: six calls go out at second 10, one more than the API allows in a window. No exception here; the API would answer the extra call with 429.
+explain: The window has to be measured from when calls really happen. Record the stamp after the wait.
+---find---
+        self.stamps.append(now())
+        if delay > 0:
+            sleep(delay)
+---replace---
+        if delay > 0:
+            sleep(delay)
+        self.stamps.append(now())
+===BUG===
+type: retries_limits
+summary: a success does not reset the failure count, so the breaker counts failures in total
+runtime: record(True) returns without touching self.failures. Three failed lookups open the breaker even when successful lookups came in between: after the third failure every lookup of a new address raises ApiDown("circuit open") for a minute although the API is mostly healthy. No exception other than that ApiDown.
+explain: The rule is three failures in a row. A success has to set the count back to zero.
+---find---
+        if ok:
+            return
+---replace---
+        if ok:
+            self.failures = 0
+            return
+===BUG===
+type: retries_limits
+summary: the cache test is reversed: fresh entries are ignored and stale ones are served
+runtime: A new entry has an age of 0, and 0 > 300 is False, so _cached() reports MISSING and every lookup calls the API again: two lookups of the same address make two API calls. Once an entry is older than 5 minutes the test becomes True and that stale value is returned from then on. No exception.
+explain: An entry may be used while its age is at most CACHE_TTL, so the comparison has to be <=.
+---find---
+        if entry is not None and now() - entry["at"] > CACHE_TTL:
+---replace---
+        if entry is not None and now() - entry["at"] <= CACHE_TTL:
+===BUG===
+type: boundaries
+summary: range(1, MAX_ATTEMPTS) makes one attempt fewer than allowed
+runtime: range(1, 4) yields 1, 2 and 3, so only three attempts are made. "slow ln" fails three times and would answer on the fourth, but the loop ends and geocode() raises ApiDown saying "after 4 attempts" although the API was called three times.
+explain: range() leaves out its stop value. Four attempts numbered from 1 need range(1, MAX_ATTEMPTS + 1).
+---find---
+        for attempt in range(1, MAX_ATTEMPTS):
+---replace---
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+===BUG===
+type: error_handling
+summary: a temporary failure is swallowed and cached as "address not known"
+runtime: When _call() raises ApiDown, the except block sets body to None and carries on. geocode("down ave") returns None, as if the address did not exist, and that None is stored in the cache, so the wrong answer is kept for five minutes after the API is back. No exception reaches the caller.
+explain: "The API is down" and "the address does not exist" are different outcomes. After noting the failure for the breaker, the exception has to be raised again and nothing cached.
+---find---
+            body = None
+---replace---
+            raise
+===END===

@@ -1,0 +1,122 @@
+===META===
+topic: numbers_money
+level: file
+try: 0.1 + 0.2 == 0.3
+===TITLE===
+Invoice arithmetic
+===TASK===
+invoice(lines, discount_percent) should work out the discount, the tax and the total correctly, and is_settled() should recognise an invoice that has been paid in full.
+===SETUP===
+LINES = [("design", 2, 450.0), ("hosting", 12, 20.0), ("support", 1, 60.1)]
+PAYMENTS = [500.0, 400.1, 396.01]
+
+
+def reset():
+    pass
+===CODE===
+"""Work out invoice totals.
+
+Amounts are in dollars. A line is (description, quantity, unit price).
+The discount is given as a percentage of the subtotal, and tax is charged
+on what is left after the discount.
+"""
+
+TAX_PERCENT = 20
+
+
+def subtotal(lines):
+    """Return the sum of quantity times unit price, rounded to cents."""
+    return round(sum(quantity * price for _, quantity, price in lines), 2)
+
+
+def discount_amount(amount, percent):
+    """Return the discount: percent of amount, rounded to cents.
+
+    discount_amount(200, 15) is 30.0.
+    """
+    return round(amount * percent, 2)
+
+
+def with_tax(amount):
+    """Return the amount plus TAX_PERCENT tax, rounded to cents.
+
+    with_tax(100) is 120.0.
+    """
+    return round(amount * 1 + TAX_PERCENT / 100, 2)
+
+
+def invoice(lines, discount_percent=0):
+    """Return the invoice figures as a dict: subtotal, discount, net and total."""
+    amount = subtotal(lines)
+    discount = discount_amount(amount, discount_percent)
+    net = round(amount - discount, 2)
+    return {"subtotal": amount, "discount": discount, "net": net, "total": with_tax(net)}
+
+
+def is_settled(payments, total):
+    """True when the payments add up to the invoice total, to the cent."""
+    return sum(payments) == total
+
+
+def balance_due(payments, total):
+    """Return what is still owed, rounded to cents (negative if overpaid)."""
+    return (round(total * 100) - round(sum(payments) * 100)) / 100
+
+
+if __name__ == "__main__":
+    figures = invoice(LINES, discount_percent=10)
+    for name in ("subtotal", "discount", "net", "total"):
+        print("%-9s %10.2f" % (name, figures[name]))
+    print("payments:", PAYMENTS, "| settled:", is_settled(PAYMENTS, figures["total"]), "| due:", balance_due(PAYMENTS, figures["total"]))
+===HELPERS===
+LINES
+    Sample invoice lines: [("design", 2, 450.0), ("hosting", 12, 20.0), ("support", 1, 60.1)]. The subtotal is 1200.10.
+PAYMENTS
+    Three payments, [500.0, 400.1, 396.01], which add up to 1296.11: the sample invoice's total with a 10 percent discount.
+TAX_PERCENT (in your code)
+    20, so with_tax(100) is 120.0.
+===TESTS===
+def test_discount_is_a_percentage():
+    assert discount_amount(200, 15) == 30.0 and discount_amount(200, 0) == 0, "15 percent of 200 is 30.0, got %r" % (discount_amount(200, 15),)
+
+
+def test_with_tax():
+    assert with_tax(100) == 120.0 and with_tax(0) == 0.0, "100 plus 20 percent tax is 120.0, got %r" % (with_tax(100),)
+
+
+def test_invoice_figures():
+    figures = invoice(LINES, discount_percent=10)
+    assert figures == {"subtotal": 1200.1, "discount": 120.01, "net": 1080.09, "total": 1296.11}, "figures are off: %r" % (figures,)
+
+
+def test_settled_to_the_cent():
+    assert is_settled([500.0, 400.1, 396.01], 1296.11), "the three payments add up to 1296.11, so the invoice is settled"
+    assert not is_settled([500.0, 400.1], 1296.11) and balance_due([500.0, 400.1], 1296.11) == 396.01, "a part-paid invoice is not settled"
+===BUG===
+type: numbers_money
+summary: multiplies by the percentage without dividing by 100
+runtime: discount_amount(200, 15) returns 200 * 15, which is 3000.0: fifteen times the amount where 15 percent, 30.0, is meant. With a 10 percent discount the sample invoice gets a discount of 12001.0 and a negative net amount. No exception.
+explain: A percentage is a number out of 100. The amount has to be multiplied by percent / 100.
+---find---
+    return round(amount * percent, 2)
+---replace---
+    return round(amount * percent / 100, 2)
+===BUG===
+type: numbers_money
+summary: missing parentheses: the tax rate is added instead of applied
+runtime: Multiplication and division happen before addition, so the expression is (amount * 1) + (20 / 100): the amount plus 0.2. with_tax(100) returns 100.2 where 120.0 is right, so every invoice is charged 20 cents of tax whatever its size. No exception.
+explain: The factor 1 + TAX_PERCENT / 100 has to be computed first, which needs parentheses: amount * (1 + TAX_PERCENT / 100).
+---find---
+    return round(amount * 1 + TAX_PERCENT / 100, 2)
+---replace---
+    return round(amount * (1 + TAX_PERCENT / 100), 2)
+===BUG===
+type: numbers_money
+summary: compares float sums with ==
+runtime: 500.0 + 400.1 + 396.01 is 1296.1100000000001 in binary floating point, not 1296.11. The == test is False, so an invoice that has been paid to the cent is reported as not settled. No exception.
+explain: Sums of floats carry tiny rounding errors, so exact equality is unreliable. Compare amounts rounded to cents (or keep money in integer cents throughout).
+---find---
+    return sum(payments) == total
+---replace---
+    return round(sum(payments), 2) == round(total, 2)
+===END===

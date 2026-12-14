@@ -1,0 +1,174 @@
+===META===
+topic: api_calls
+level: file
+try: get_ticket(TOKEN, 1)
+===TITLE===
+Help-desk ticket client
+===TASK===
+The client should create a ticket with POST, read it back with GET, and close one with PATCH against the tickets API.
+===SETUP===
+import mockhttp
+
+TOKEN = "t0ken-123"
+BASE = "https://desk.example.test/api"
+TICKETS = {}
+_next = {"id": 1}
+
+
+def _create(fields):
+    ticket = {"id": _next["id"], "title": fields["title"], "status": "open", "priority": fields.get("priority", "normal")}
+    TICKETS[ticket["id"]] = ticket
+    _next["id"] += 1
+    return ticket
+
+
+def reset():
+    TICKETS.clear()
+    _next["id"] = 1
+    for title in ("Printer jam", "VPN down"):
+        _create({"title": title})
+
+
+def _server(request):
+    if request.headers.get("Authorization") != "Bearer " + TOKEN:
+        return 401, {"error": "missing or malformed bearer token"}
+    parts = [p for p in request.path.split("/") if p]
+    if parts[:2] != ["api", "tickets"] or len(parts) > 3:
+        return 404, {"error": "no such route: %s" % request.path}
+    if len(parts) == 2:
+        if request.method == "GET":
+            status = request.query.get("status")
+            return {"tickets": [dict(t) for t in TICKETS.values() if status in (None, t["status"])]}
+        if request.method == "POST":
+            body = request.json
+            if not isinstance(body, dict) or not body.get("title"):
+                return 400, {"error": "expected a JSON body with a title"}
+            return 201, dict(_create(body))
+        return 405, {"error": "method not allowed"}
+    if not parts[2].isdigit() or int(parts[2]) not in TICKETS:
+        return 404, {"error": "no such ticket"}
+    ticket = TICKETS[int(parts[2])]
+    if request.method == "GET":
+        return dict(ticket)
+    if request.method == "PATCH":
+        body = request.json
+        if not isinstance(body, dict):
+            return 400, {"error": "expected a JSON body"}
+        ticket.update({k: v for k, v in body.items() if k in ("status", "priority", "title")})
+        return dict(ticket)
+    if request.method == "DELETE":
+        del TICKETS[ticket["id"]]
+        return 204
+    return 405, {"error": "method not allowed"}
+
+
+mockhttp.serve(_server)
+reset()
+===CODE===
+"""A small client for the help-desk tickets API."""
+import requests
+
+
+def auth_headers(token):
+    """Return the headers every request needs: a Bearer token."""
+    return {"Authorization": "Bearer " + token}
+
+
+def create_ticket(token, title, priority="normal"):
+    """Create a ticket and return its id.
+
+    POST /tickets takes a JSON body {"title": ..., "priority": ...} and
+    answers 201 with the new ticket. Raises requests.HTTPError otherwise.
+    """
+    payload = {"title": title, "priority": priority}
+    resp = requests.post(BASE + "/tickets", headers=auth_headers(token), data=payload)
+    resp.raise_for_status()
+    return resp.json()["id"]
+
+
+def get_ticket(token, ticket_id):
+    """Return the ticket as a dict, or None if it does not exist (404)."""
+    resp = requests.get(BASE + "/tickets/" + str(ticket_id), headers=auth_headers(token))
+    if resp.status_code == 404:
+        return None
+    resp.raise_for_status()
+    return resp.json()
+
+
+def close_ticket(token, ticket_id):
+    """Set the ticket's status to "closed" and return the updated ticket.
+
+    PATCH /tickets/<id> takes a JSON body with the fields to change.
+    """
+    url = BASE + "/tickets" + str(ticket_id)
+    resp = requests.patch(url, headers=auth_headers(token), json={"status": "closed"})
+    resp.raise_for_status()
+    return resp.json()
+
+
+def open_titles(token):
+    """Return the titles of the open tickets (GET /tickets?status=open)."""
+    resp = requests.get(BASE + "/tickets", headers=auth_headers(token), params={"status": "open"})
+    resp.raise_for_status()
+    return [ticket["title"] for ticket in resp.json()["tickets"]]
+
+
+if __name__ == "__main__":
+    new_id = create_ticket(TOKEN, "Laptop will not boot", priority="high")
+    print("created ticket", new_id, get_ticket(TOKEN, new_id))
+    print("closed:", close_ticket(TOKEN, 1)["status"])
+    print("still open:", open_titles(TOKEN))
+===HELPERS===
+requests (the real library)
+    Calls go to this drill's fake help-desk API. Nothing leaves the page.
+BASE, TOKEN
+    "https://desk.example.test/api" and a valid token. Every request needs "Authorization: Bearer <TOKEN>" (else 401).
+GET /tickets            -> 200 {"tickets": [...]}; optional query parameter status=open or status=closed
+POST /tickets           -> 201 with the new ticket; needs a JSON body with a "title" (else 400)
+GET /tickets/<id>       -> 200 with the ticket, or 404
+PATCH /tickets/<id>     -> 200 with the updated ticket; JSON body with "status", "priority" or "title"
+DELETE /tickets/<id>    -> 204
+TICKETS
+    The tickets on the server as {id: ticket}. It starts with two open ones, ids 1 and 2.
+mockhttp.calls
+    The requests the fake server has received. After a call, try mockhttp.calls[-1].method, .url, .json, .form.
+===TESTS===
+def test_create_returns_the_new_id():
+    new_id = create_ticket(TOKEN, "Screen flickers")
+    assert new_id == 3 and TICKETS[3]["title"] == "Screen flickers", "the ticket was not created on the server"
+
+
+def test_create_sends_the_priority():
+    new_id = create_ticket(TOKEN, "Disk full", priority="high")
+    assert TICKETS[new_id]["priority"] == "high", "the priority did not reach the server"
+
+
+def test_close_updates_the_ticket():
+    assert close_ticket(TOKEN, 1)["status"] == "closed", "close_ticket should return the closed ticket"
+    assert TICKETS[1]["status"] == "closed", "the server still has the ticket open"
+
+
+def test_open_titles_after_closing():
+    close_ticket(TOKEN, 2)
+    assert open_titles(TOKEN) == ["Printer jam"], "only the first ticket should still be open"
+
+
+def test_get_missing_ticket():
+    assert get_ticket(TOKEN, 999) is None, "a missing ticket should give None"
+===BUG===
+summary: sends the body form-encoded instead of as JSON
+runtime: data=payload sends title=Laptop+will+not+boot&priority=high with Content-Type application/x-www-form-urlencoded. The API wants JSON, finds no JSON body and answers 400, so raise_for_status() raises requests.HTTPError: 400 Client Error: Bad Request.
+explain: In requests, data= form-encodes a dict and json= serialises it as JSON with the right Content-Type. This endpoint documents a JSON body, so it needs json=payload.
+---find---
+    resp = requests.post(BASE + "/tickets", headers=auth_headers(token), data=payload)
+---replace---
+    resp = requests.post(BASE + "/tickets", headers=auth_headers(token), json=payload)
+===BUG===
+summary: missing slash between the path and the id
+runtime: For ticket 1 the URL becomes https://desk.example.test/api/tickets1. No such route exists, the API answers 404, and raise_for_status() raises requests.HTTPError: 404 Client Error: Not Found.
+explain: The id is a path segment of its own: /tickets/<id>. Concatenating without the slash glues it onto the word tickets. get_ticket builds the same URL correctly.
+---find---
+    url = BASE + "/tickets" + str(ticket_id)
+---replace---
+    url = BASE + "/tickets/" + str(ticket_id)
+===END===

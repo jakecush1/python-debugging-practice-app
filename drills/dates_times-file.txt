@@ -1,0 +1,147 @@
+===META===
+topic: dates_times
+level: file
+try: date(2026, 1, 31).replace(month=2)
+===TITLE===
+Subscription renewals
+===TASK===
+The renewal helpers should find the same day next month even at a month end or in December, count only completed years, and treat Saturday and Sunday as the weekend.
+===SETUP===
+from datetime import date
+
+TODAY = date(2026, 3, 14)
+SUBSCRIBERS = [
+    {"name": "ana", "started": date(2023, 3, 14)},
+    {"name": "ben", "started": date(2023, 11, 2)},
+    {"name": "chloe", "started": date(2026, 1, 31)},
+]
+
+
+def reset():
+    pass
+===CODE===
+"""Dates for monthly subscriptions: renewal days and anniversaries."""
+import calendar
+from datetime import date, timedelta
+
+
+def days_in_month(year, month):
+    """Return the number of days in a month."""
+    return calendar.monthrange(year, month)[1]
+
+
+def next_month(day):
+    """Return the same day of the following month.
+
+    When the following month is shorter, its last day is used: 31 January
+    gives 28 February (29 in a leap year). December rolls over to January
+    of the next year.
+    """
+    return day.replace(month=day.month + 1)
+
+
+def years_subscribed(started, today):
+    """Return the number of whole years completed since the subscription started.
+
+    The count goes up on the anniversary itself: started 14 March 2023,
+    it is 2 on 13 March 2026 and 3 on 14 March 2026.
+    """
+    return today.year - started.year
+
+
+def is_weekend(day):
+    """True for a Saturday or a Sunday."""
+    return day.weekday() in (6, 7)
+
+
+def next_business_day(day):
+    """Return day itself if it is a weekday, otherwise the Monday after."""
+    while is_weekend(day):
+        day += timedelta(days=1)
+    return day
+
+
+def renewal_day(started, today):
+    """Return the next monthly renewal on or after today, moved to a business day."""
+    renewal = started
+    while renewal < today:
+        renewal = next_month(renewal)
+    return next_business_day(renewal)
+
+
+def loyalty_line(subscriber, today):
+    """Return a line such as "ana: 3 years, renews 2026-03-16"."""
+    years = years_subscribed(subscriber["started"], today)
+    return "%s: %d years, renews %s" % (subscriber["name"], years, renewal_day(subscriber["started"], today))
+
+
+if __name__ == "__main__":
+    print("after 31 January:", next_month(date(2026, 1, 31)), "| after 15 December:", next_month(date(2026, 12, 15)))
+    print("is Saturday 14 March a weekend:", is_weekend(TODAY))
+    for subscriber in SUBSCRIBERS:
+        print(loyalty_line(subscriber, TODAY))
+===HELPERS===
+TODAY
+    date(2026, 3, 14), a Saturday: the day the sample run pretends it is.
+SUBSCRIBERS
+    Three subscribers with a "started" date: ana on 14 March 2023, ben on 2 November 2023 and chloe on 31 January 2026.
+date, timedelta, calendar (standard library)
+    day.weekday() is 0 for Monday up to 6 for Sunday. calendar.monthrange(year, month)[1] is the number of days in a month.
+===TESTS===
+def test_next_month_plain():
+    assert next_month(date(2026, 3, 14)) == date(2026, 4, 14), "14 March is followed by 14 April"
+
+
+def test_next_month_at_a_month_end():
+    assert next_month(date(2026, 1, 31)) == date(2026, 2, 28), "31 January 2026 should give 28 February, got an error or another date"
+    assert next_month(date(2024, 1, 31)) == date(2024, 2, 29) and next_month(date(2026, 3, 31)) == date(2026, 4, 30), "leap February or a 30-day month is off"
+
+
+def test_next_month_in_december():
+    assert next_month(date(2026, 12, 15)) == date(2027, 1, 15), "15 December should give 15 January of the next year"
+
+
+def test_years_subscribed():
+    started = date(2023, 3, 14)
+    assert years_subscribed(started, date(2026, 3, 14)) == 3 and years_subscribed(started, date(2026, 3, 13)) == 2, "the count should go up on the anniversary, not before"
+    assert years_subscribed(date(2023, 11, 2), date(2026, 3, 14)) == 2, "2 November 2023 to 14 March 2026 is 2 whole years, got %r" % (years_subscribed(date(2023, 11, 2), date(2026, 3, 14)),)
+
+
+def test_weekend_and_business_day():
+    assert is_weekend(date(2026, 3, 14)) and is_weekend(date(2026, 3, 15)) and not is_weekend(date(2026, 3, 13)), "14 and 15 March 2026 are Saturday and Sunday; the 13th is a Friday"
+    assert next_business_day(date(2026, 3, 14)) == date(2026, 3, 16) and next_business_day(date(2026, 3, 12)) == date(2026, 3, 12), "next_business_day is off"
+
+
+def test_loyalty_lines():
+    got = [loyalty_line(subscriber, TODAY) for subscriber in SUBSCRIBERS]
+    assert got == ["ana: 3 years, renews 2026-03-16", "ben: 2 years, renews 2026-04-02", "chloe: 0 years, renews 2026-03-30"], "lines are off: %r" % (got,)
+===BUG===
+type: dates_times
+summary: replace(month=...) fails at month ends and in December
+runtime: next_month(date(2026, 1, 31)) asks for 31 February and raises ValueError: day is out of range for month. next_month(date(2026, 12, 15)) asks for month 13 and raises ValueError: month must be in 1..12. Dates in the middle of the year work.
+explain: Month arithmetic has two edges: the year changes after December, and the day has to be capped at the length of the new month. days_in_month() gives that length.
+---find---
+    return day.replace(month=day.month + 1)
+---replace---
+    year, month = (day.year + 1, 1) if day.month == 12 else (day.year, day.month + 1)
+    return date(year, month, min(day.day, days_in_month(year, month)))
+===BUG===
+type: dates_times
+summary: subtracts the years without checking whether the anniversary has passed
+runtime: 2026 - 2023 is 3 whatever the month. A subscription started on 2 November 2023 is counted as 3 years old on 14 March 2026, eight months before its third anniversary. No exception.
+explain: The difference in years is one too many until this year's anniversary has been reached. Compare (month, day) and subtract 1 when today is still before it.
+---find---
+    return today.year - started.year
+---replace---
+    before_anniversary = (today.month, today.day) < (started.month, started.day)
+    return today.year - started.year - (1 if before_anniversary else 0)
+===BUG===
+type: dates_times
+summary: weekday() numbers Saturday and Sunday 5 and 6, not 6 and 7
+runtime: weekday() runs from 0 for Monday to 6 for Sunday, so Saturday is 5. The tuple (6, 7) matches Sunday only: is_weekend() is False for Saturday 14 March, and a renewal that falls on a Saturday is not moved to Monday. No exception.
+explain: weekday() is zero-based: Saturday and Sunday are 5 and 6. (isoweekday() is the one that numbers them 6 and 7.)
+---find---
+    return day.weekday() in (6, 7)
+---replace---
+    return day.weekday() in (5, 6)
+===END===

@@ -1,0 +1,69 @@
+===META===
+topic: web_crawler
+level: drill
+try: get_links(PAGE)
+===TITLE===
+Resolve the links on a page
+===TASK===
+crawl_links(page_url) should turn every link on a page into the absolute URL a browser would open, including links relative to the page's own folder.
+===SETUP===
+ROOT = "https://docs.example.test"
+PAGE = ROOT + "/guide/setup/intro.html"
+_LINKS = {PAGE: ["/pricing", "install.html", "../faq.html", "https://status.example.net/", "images/map.png"]}
+
+
+def reset():
+    pass
+
+
+def get_links(page_url):
+    return list(_LINKS.get(page_url, []))
+===CODE===
+import urllib.parse
+
+
+def resolve(page_url, href):
+    """Return the absolute URL that href points to when it appears on page_url.
+
+    href may be absolute, root-relative ("/pricing") or relative to the page's folder ("install.html", "../faq.html").
+    """
+    if urllib.parse.urlsplit(href).scheme:
+        return href
+    return ROOT + "/" + href.lstrip("/")
+
+
+def crawl_links(page_url):
+    """Return the absolute URL of every link on a page, in page order."""
+    return [resolve(page_url, href) for href in get_links(page_url)]
+
+
+if __name__ == "__main__":
+    print("\n".join(crawl_links(PAGE)))
+===HELPERS===
+get_links(page_url) -> list of hrefs
+    The links on a page, exactly as written in its HTML. Only PAGE has any.
+ROOT, PAGE
+    "https://docs.example.test" and the sample page, ROOT + "/guide/setup/intro.html". Its links are
+    "/pricing", "install.html", "../faq.html", "https://status.example.net/" and "images/map.png".
+===TESTS===
+def test_absolute_and_root_relative():
+    assert resolve(PAGE, "https://status.example.net/") == "https://status.example.net/", "an absolute link is returned as it is"
+    assert resolve(PAGE, "/pricing") == ROOT + "/pricing", "a root-relative link hangs off the root"
+
+
+def test_folder_relative_links():
+    assert resolve(PAGE, "install.html") == ROOT + "/guide/setup/install.html", '"install.html" is next to the page, got %r' % (resolve(PAGE, "install.html"),)
+    assert resolve(PAGE, "../faq.html") == ROOT + "/guide/faq.html", '"../faq.html" is one folder up, got %r' % (resolve(PAGE, "../faq.html"),)
+
+
+def test_crawl_links():
+    assert crawl_links(PAGE)[4] == ROOT + "/guide/setup/images/map.png", "the image link is off: %r" % (crawl_links(PAGE)[4],)
+===BUG===
+summary: resolves every relative link against the site root, not the page
+runtime: "install.html" on /guide/setup/intro.html becomes https://docs.example.test/install.html, a page that does not exist; the right address is /guide/setup/install.html. "../faq.html" becomes https://docs.example.test/../faq.html. Only links that start with "/" come out right. No exception.
+explain: A relative link is relative to the page it is on. urllib.parse.urljoin(page_url, href) applies the browser's rules, including "../" and root-relative paths.
+---find---
+    return ROOT + "/" + href.lstrip("/")
+---replace---
+    return urllib.parse.urljoin(page_url, href)
+===END===

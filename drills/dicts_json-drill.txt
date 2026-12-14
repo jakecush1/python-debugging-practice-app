@@ -1,0 +1,67 @@
+===META===
+topic: dicts_json
+level: drill
+try: get_profile("u3")
+===TITLE===
+Contact email lookup
+===TASK===
+contact_email(user_id) should return the user's email address, or None when the profile has none.
+===SETUP===
+PROFILES = {
+    "u1": {"name": "Ada", "contact": {"email": "ada@example.test", "phone": "555-0101"}},
+    "u2": {"name": "Bo", "contact": {"email": "bo@example.test"}},
+    "u3": {"name": "Cy", "contact": {"phone": "555-0103"}},
+    "u4": {"name": "Di"},
+}
+
+
+def reset():
+    pass
+
+
+def get_profile(user_id):
+    if user_id not in PROFILES:
+        raise LookupError("no such user: %r" % (user_id,))
+    return {k: (dict(v) if isinstance(v, dict) else v) for k, v in PROFILES[user_id].items()}
+===CODE===
+def contact_email(user_id):
+    """Return the user's email address, or None if the profile has none.
+
+    get_profile(user_id) returns {"name": ..., "contact": {"email": ...}}.
+    The "contact" section and its "email" field are both optional.
+    """
+    profile = get_profile(user_id)
+    contact = profile.get("contact", {})
+    return contact["email"]
+
+
+if __name__ == "__main__":
+    for user_id in ["u1", "u2", "u3", "u4"]:
+        print(user_id, contact_email(user_id))
+===HELPERS===
+get_profile(user_id) -> dict
+    One user's profile from the fake API, for example
+    {"name": "Ada", "contact": {"email": "ada@example.test", "phone": "555-0101"}}.
+    Raises LookupError for an unknown user id.
+PROFILES
+    The four profiles on the server, keyed "u1" to "u4". Print it to see which fields each one has.
+===TESTS===
+def test_profile_with_email():
+    assert contact_email("u1") == "ada@example.test", "u1 has an email and it should be returned"
+
+
+def test_contact_without_email():
+    assert contact_email("u3") is None, "a contact section with no email should give None"
+
+
+def test_no_contact_section():
+    assert contact_email("u4") is None, "a profile with no contact section should give None"
+===BUG===
+summary: indexes an optional key instead of using .get
+runtime: u1 and u2 print their emails. u3 has a contact section with only a phone number, so contact["email"] raises KeyError: 'email' and the loop stops before u4.
+explain: profile.get("contact", {}) handles a missing contact section, but the email inside it is optional too. Square brackets raise on a missing key; .get returns None.
+---find---
+    return contact["email"]
+---replace---
+    return contact.get("email")
+===END===

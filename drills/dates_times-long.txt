@@ -1,0 +1,418 @@
+===META===
+topic: dates_times
+level: long
+try: planned_hours("22:00", "06:00")
+===TITLE===
+Shift timesheets
+===TASK===
+The timesheet helpers should turn clock events in epoch milliseconds into shifts on the right local day, with correct hours, holiday pay, payroll lock, weekly totals in time order and overtime.
+===SETUP===
+from datetime import date, datetime, timedelta, timezone
+
+LOCAL = timezone(timedelta(hours=-5))
+HOLIDAYS = {date(2026, 3, 13)}
+
+
+def _ms(day, hour, minute=0):
+    return int(datetime(2026, 3, day, hour, minute, tzinfo=LOCAL).timestamp() * 1000)
+
+
+CLOCK_EVENTS = [
+    {"worker": "ana", "in": _ms(1, 20), "out": _ms(2, 2)},
+    {"worker": "ben", "in": _ms(9, 9), "out": _ms(9, 17)},
+    {"worker": "ana", "in": _ms(9, 22), "out": _ms(10, 6)},
+    {"worker": "ben", "in": _ms(10, 8), "out": _ms(10, 20)},
+    {"worker": "ana", "in": _ms(10, 22), "out": _ms(11, 6, 30)},
+    {"worker": "ben", "in": _ms(11, 6), "out": _ms(11, 18)},
+    {"worker": "ben", "in": _ms(12, 8), "out": _ms(12, 20)},
+    {"worker": "ana", "in": _ms(12, 22), "out": _ms(13, 6)},
+    {"worker": "ben", "in": _ms(13, 9), "out": _ms(13, 15)},
+]
+
+
+def reset():
+    pass
+
+
+def get_events():
+    return [dict(event) for event in CLOCK_EVENTS]
+===CODE===
+"""Timesheets for shift workers.
+
+Clock events come from the time-clock API as epoch milliseconds, for
+example {"worker": "ana", "in": 1773111600000, "out": 1773140400000}.
+Everything people see is in the site's local time, LOCAL, which is UTC-5.
+
+The rules:
+- a shift belongs to the local calendar day on which it started;
+- a shift that starts on a public holiday (HOLIDAYS, a set of local
+  dates) is paid double;
+- hours above WEEKLY_HOURS in one ISO week are overtime.
+"""
+from datetime import date, datetime, timedelta, timezone
+
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+WEEKLY_HOURS = 40
+
+
+def from_millis(stamp):
+    """Return the aware UTC datetime for an epoch timestamp in milliseconds."""
+    return EPOCH + timedelta(seconds=stamp)
+
+
+def to_millis(moment):
+    """Return the epoch timestamp in milliseconds for an aware datetime: the reverse of from_millis()."""
+    return int((moment - EPOCH).total_seconds() * 1000)
+
+
+def local_time(moment):
+    """Return an aware datetime's local time of day as "HH:MM"."""
+    return moment.astimezone(LOCAL).strftime("%H:%M")
+
+
+def local_day(moment):
+    """Return the local calendar date of an aware datetime."""
+    return moment.date()
+
+
+def to_shift(event):
+    """Turn a clock event into a shift: {"worker", "start", "end", "day", "hours"}.
+
+    start and end are aware datetimes, day is the local date on which the
+    shift started and hours is its length.
+    """
+    start, end = from_millis(event["in"]), from_millis(event["out"])
+    return {"worker": event["worker"], "start": start, "end": end, "day": local_day(start),
+            "hours": (end - start).total_seconds() / 3600}
+
+
+def all_shifts(events):
+    """Return the shifts for a list of clock events, earliest start first."""
+    return sorted((to_shift(event) for event in events), key=lambda shift: shift["start"])
+
+
+def shifts_on(shifts, day):
+    """Return the shifts that belong to one local day."""
+    return [shift for shift in shifts if shift["day"] == day]
+
+
+def total_hours(shifts, worker):
+    """Return all the hours a worker has in the shifts."""
+    return sum(shift["hours"] for shift in shifts if shift["worker"] == worker)
+
+
+def spans_midnight(shift):
+    """True when a shift ends on a later local day than it started."""
+    start, end = shift["start"].astimezone(LOCAL), shift["end"].astimezone(LOCAL)
+    return end.date() > start.date()
+
+
+def longest_shift(shifts, worker):
+    """Return the worker's longest shift, or None when the worker has none."""
+    mine = [shift for shift in shifts if shift["worker"] == worker]
+    return max(mine, key=lambda shift: shift["hours"]) if mine else None
+
+
+def minutes_late(shift, planned_start):
+    """Return how many minutes after the planned start ("HH:MM", local time, same day) a shift began.
+
+    Starting on time or early gives 0.
+    """
+    hour, minute = (int(part) for part in planned_start.split(":"))
+    planned = shift["start"].astimezone(LOCAL).replace(hour=hour, minute=minute, second=0, microsecond=0)
+    return max(0, int((shift["start"] - planned).total_seconds() // 60))
+
+
+def is_holiday(moment):
+    """True when an aware datetime falls on a public holiday, going by the local date."""
+    return moment in HOLIDAYS
+
+
+def paid_hours(shift):
+    """Return the hours to pay for a shift: double when it started on a holiday."""
+    return shift["hours"] * 2 if is_holiday(shift["start"]) else shift["hours"]
+
+
+def pay(shifts, worker, hourly_rate):
+    """Return a worker's pay for the shifts, with holiday hours counted double, rounded to cents."""
+    return round(sum(paid_hours(shift) for shift in shifts if shift["worker"] == worker) * hourly_rate, 2)
+
+
+def planned_hours(start_text, end_text):
+    """Return the length in hours of a rota entry such as "22:00" to "06:00".
+
+    An end time at or before the start time means the shift ends the next day.
+    """
+    start = datetime.strptime(start_text, "%H:%M")
+    end = datetime.strptime(end_text, "%H:%M")
+    return (end - start).total_seconds() / 3600
+
+
+def parse_correction(text):
+    """Return the aware local datetime for a supervisor's correction such as "2026-03-09 10:15 PM"."""
+    return datetime.strptime(text, "%Y-%m-%d %H:%M %p").replace(tzinfo=LOCAL)
+
+
+def lock_time(day_text):
+    """Return local midnight at the start of a day given as "YYYY-MM-DD", as an aware datetime."""
+    return datetime.strptime(day_text, "%Y-%m-%d")
+
+
+def is_locked(shift, lock_day):
+    """True when a shift started before the payroll lock and can no longer be corrected."""
+    return shift["start"] < lock_time(lock_day)
+
+
+def week_start(day):
+    """Return the Monday of the week a date falls in."""
+    return day - timedelta(days=day.weekday())
+
+
+def week_label(day):
+    """Return the ISO week of a date as a label that sorts in time order, such as "2026-W09"."""
+    year, week, _ = day.isocalendar()
+    return "%d-W%d" % (year, week)
+
+
+def weekly_hours(shifts, worker):
+    """Return [(week label, hours)] for one worker, oldest week first."""
+    weeks = {}
+    for shift in shifts:
+        if shift["worker"] == worker:
+            label = week_label(shift["day"])
+            weeks[label] = weeks.get(label, 0) + shift["hours"]
+    return sorted(weeks.items())
+
+
+def overtime(shifts, worker):
+    """Return {week label: hours above WEEKLY_HOURS} for the weeks in which a worker has overtime."""
+    return {label: hours - WEEKLY_HOURS for label, hours in weekly_hours(shifts, worker) if hours > WEEKLY_HOURS}
+
+
+def days_covered(first_day, last_day):
+    """Return the number of calendar days in a pay period, counting both the first and the last day."""
+    return (last_day - first_day).days
+
+
+def average_per_day(shifts, worker, first_day, last_day):
+    """Return a worker's mean hours per calendar day of the pay period, rounded to 2 places."""
+    total = sum(shift["hours"] for shift in shifts if shift["worker"] == worker and first_day <= shift["day"] <= last_day)
+    return round(total / days_covered(first_day, last_day), 2)
+
+
+def hours_by_day(shifts, worker):
+    """Return {local day: hours} for one worker."""
+    days = {}
+    for shift in shifts:
+        if shift["worker"] == worker:
+            days[shift["day"]] = days.get(shift["day"], 0) + shift["hours"]
+    return days
+
+
+def rest_hours(earlier, later):
+    """Return the hours between the end of one shift and the start of the next."""
+    return (later["start"] - earlier["end"]).total_seconds() / 3600
+
+
+def short_rests(shifts, worker, minimum=11):
+    """Return the days on which a worker started a shift after less than `minimum` hours of rest."""
+    mine = [shift for shift in shifts if shift["worker"] == worker]
+    return [later["day"] for earlier, later in zip(mine, mine[1:]) if rest_hours(earlier, later) < minimum]
+
+
+def is_night_shift(shift):
+    """True when a shift starts at or after 20:00 local time."""
+    return shift["start"].astimezone(LOCAL).hour >= 20
+
+
+def worker_summary(shifts, worker):
+    """Return {"shifts", "hours", "nights", "longest"} for one worker."""
+    mine = [shift for shift in shifts if shift["worker"] == worker]
+    longest = longest_shift(shifts, worker)
+    return {"shifts": len(mine), "hours": total_hours(shifts, worker), "nights": sum(is_night_shift(shift) for shift in mine),
+            "longest": longest["hours"] if longest else 0}
+
+
+def format_shift(shift):
+    """Return one line for a shift in local time, such as "ana  Mon 09 Mar 22:00-06:00   8.00h"."""
+    start, end = shift["start"].astimezone(LOCAL), shift["end"].astimezone(LOCAL)
+    return "%-4s %s-%s %6.2fh" % (shift["worker"], start.strftime("%a %d %b %H:%M"), end.strftime("%H:%M"), shift["hours"])
+
+
+if __name__ == "__main__":
+    print("rota 22:00-06:00 is", planned_hours("22:00", "06:00"), "hours")
+    print("correction:", parse_correction("2026-03-09 10:15 PM").strftime("%H:%M"))
+    print("days in 9-15 March:", days_covered(date(2026, 3, 9), date(2026, 3, 15)),
+          "| weeks in order:", sorted([week_label(date(2026, 3, 1)), week_label(date(2026, 3, 9))]))
+    shifts = all_shifts(get_events())
+    for shift in shifts[:3]:
+        print(format_shift(shift))
+    print("ana by week:", weekly_hours(shifts, "ana"), "| ben overtime:", overtime(shifts, "ben"))
+    print("ben's holiday shift pays", paid_hours(shifts[-1]), "hours | locked shifts:",
+          sum(is_locked(shift, "2026-03-09") for shift in shifts))
+===HELPERS===
+get_events() -> list of dicts
+    A fresh copy of nine clock events for ana and ben, each {"worker", "in", "out"} with times in epoch milliseconds.
+    ana works nights (22:00 to 06:00 local) and one Sunday evening on 1 March; ben works days and has 50 hours in the
+    week of 9 March.
+LOCAL
+    The site's time zone, timezone(timedelta(hours=-5)). 22:00 local is 03:00 UTC on the next day.
+HOLIDAYS
+    A set of local dates: {date(2026, 3, 13)}, a Friday.
+CLOCK_EVENTS
+    The data behind get_events().
+===TESTS===
+def _shifts():
+    return all_shifts(get_events())
+
+
+def _find(shifts, worker, day):
+    return next(shift for shift in shifts if shift["worker"] == worker and shift["start"].astimezone(LOCAL).date() == date(2026, 3, day))
+
+
+def test_from_millis():
+    assert from_millis(86400000) == datetime(1970, 1, 2, tzinfo=timezone.utc), "86,400,000 ms is one day after the epoch, got %s" % (from_millis(86400000),)
+    assert from_millis(get_events()[2]["in"]) == datetime(2026, 3, 9, 22, tzinfo=LOCAL), "ana's Monday shift starts at 22:00 local time"
+
+
+def test_shift_day_is_the_local_day():
+    shifts = _shifts()
+    monday_night = _find(shifts, "ana", 9)
+    assert monday_night["hours"] == 8.0 and monday_night["day"] == date(2026, 3, 9), "a shift that starts at 22:00 on Monday 9 March belongs to 9 March, got %s" % (monday_night["day"],)
+    assert local_day(datetime(2026, 3, 14, 1, tzinfo=timezone.utc)) == date(2026, 3, 13) and hours_by_day(shifts, "ana")[date(2026, 3, 1)] == 6.0, "01:00 UTC is still the evening before in local time"
+
+
+def test_holiday_pay():
+    shifts = _shifts()
+    assert is_holiday(datetime(2026, 3, 13, 12, tzinfo=LOCAL)) and not is_holiday(datetime(2026, 3, 12, 12, tzinfo=LOCAL)), "noon on Friday 13 March is on a holiday"
+    assert paid_hours(_find(shifts, "ben", 13)) == 12.0, "ben's 6 hours on the holiday are paid double, got %r" % (paid_hours(_find(shifts, "ben", 13)),)
+    assert paid_hours(_find(shifts, "ana", 12)) == 8.0 and pay(shifts, "ben", 20) == 1120.0 and pay(shifts, "ana", 20) == 610.0, "ana's Thursday night shift is not on the holiday; pay is off: ben %r, ana %r" % (pay(shifts, "ben", 20), pay(shifts, "ana", 20))
+
+
+def test_planned_hours_across_midnight():
+    assert planned_hours("09:00", "17:00") == 8.0, "a day shift from 9 to 5 is 8 hours"
+    assert planned_hours("22:00", "06:00") == 8.0, "22:00 to 06:00 is 8 hours, got %r" % (planned_hours("22:00", "06:00"),)
+    assert planned_hours("23:30", "00:15") == 0.75 and planned_hours("08:00", "08:00") == 24.0, "an end at or before the start is on the next day"
+
+
+def test_corrections_use_am_and_pm():
+    assert parse_correction("2026-03-09 10:15 PM") == datetime(2026, 3, 9, 22, 15, tzinfo=LOCAL), "10:15 PM is 22:15, got %s" % (parse_correction("2026-03-09 10:15 PM"),)
+    assert parse_correction("2026-03-09 09:00 AM") == datetime(2026, 3, 9, 9, tzinfo=LOCAL) and parse_correction("2026-03-09 12:05 AM") == datetime(2026, 3, 9, 0, 5, tzinfo=LOCAL), "morning times are off"
+
+
+def test_payroll_lock():
+    shifts = _shifts()
+    assert lock_time("2026-03-09") == datetime(2026, 3, 9, tzinfo=LOCAL), "the lock is midnight local time"
+    assert is_locked(_find(shifts, "ana", 1), "2026-03-09") and not is_locked(_find(shifts, "ben", 9), "2026-03-09"), "only the shift of 1 March is before the lock"
+    assert sum(is_locked(shift, "2026-03-09") for shift in shifts) == 1, "exactly one shift is locked"
+
+
+def test_weeks_sort_in_time_order():
+    assert week_label(date(2026, 3, 1)) == "2026-W09" and week_label(date(2026, 3, 9)) == "2026-W11", "labels are off: %r, %r" % (week_label(date(2026, 3, 1)), week_label(date(2026, 3, 9)))
+    assert weekly_hours(_shifts(), "ana") == [("2026-W09", 6.0), ("2026-W11", 24.5)], "ana's weeks should be oldest first: %r" % (weekly_hours(_shifts(), "ana"),)
+
+
+def test_overtime():
+    shifts = _shifts()
+    assert overtime(shifts, "ben") == {"2026-W11": 10.0} and overtime(shifts, "ana") == {}, "ben has 50 hours in week 11, so 10 of overtime: %r" % (overtime(shifts, "ben"),)
+
+
+def test_days_in_a_pay_period():
+    assert days_covered(date(2026, 3, 9), date(2026, 3, 15)) == 7, "Monday to Sunday is 7 days, got %r" % (days_covered(date(2026, 3, 9), date(2026, 3, 15)),)
+    assert days_covered(date(2026, 3, 9), date(2026, 3, 9)) == 1 and average_per_day(_shifts(), "ben", date(2026, 3, 9), date(2026, 3, 13)) == 10.0, "ben works 50 hours in the 5 days from 9 to 13 March"
+
+
+def test_small_helpers():
+    shifts = _shifts()
+    monday_night, friday = _find(shifts, "ana", 9), _find(shifts, "ben", 13)
+    assert to_millis(from_millis(1773111600000)) == 1773111600000 and local_time(monday_night["start"]) == "22:00" and week_start(date(2026, 3, 13)) == date(2026, 3, 9) and week_start(date(2026, 3, 1)) == date(2026, 2, 23), "to_millis, local_time or week_start is off"
+    assert len(shifts_on(shifts, date(2026, 3, 9))) == 2 and total_hours(shifts, "ben") == 50.0 and total_hours(shifts, "ana") == 30.5 and spans_midnight(monday_night) and not spans_midnight(friday), "shifts_on, total_hours or spans_midnight is off"
+    assert longest_shift(shifts, "ana")["hours"] == 8.5 and longest_shift(shifts, "zed") is None and minutes_late(friday, "08:45") == 15 and minutes_late(friday, "09:00") == 0 and minutes_late(friday, "09:30") == 0, "longest_shift or minutes_late is off"
+    assert worker_summary(shifts, "ana") == {"shifts": 4, "hours": 30.5, "nights": 4, "longest": 8.5}, "worker_summary is off: %r" % (worker_summary(shifts, "ana"),)
+
+
+def test_rests_nights_and_lines():
+    shifts = _shifts()
+    assert short_rests(shifts, "ben") == [date(2026, 3, 11)] and short_rests(shifts, "ana") == [], "ben had only 10 hours of rest before Wednesday's shift: %r" % (short_rests(shifts, "ben"),)
+    assert [is_night_shift(shift) for shift in shifts[:3]] == [True, False, True], "is_night_shift is off"
+    assert format_shift(shifts[2]) == "ana  Mon 09 Mar 22:00-06:00   8.00h" and format_shift(shifts[-1]) == "ben  Fri 13 Mar 09:00-15:00   6.00h", "format_shift is off: %r" % (format_shift(shifts[2]),)
+===REVIEW===
+purpose: The timesheet logic for shift workers: it converts clock events from epoch milliseconds into shifts in local time and works out hours, holiday pay, the payroll lock, weekly totals, overtime and rest periods.
+better: Keep every moment as an aware UTC datetime inside the module and convert to local time in exactly one place, so no function can pick the wrong calendar day by accident.
+better: Use a real time zone (zoneinfo) rather than a fixed UTC-5 offset; the fixed offset is an hour off for half the year where daylight saving applies.
+better: Put the unit in the names (in_ms, out_ms) and add tests around the awkward moments: shifts across midnight, across a week or year boundary, and on the day the clocks change.
+===BUG===
+type: dates_times
+summary: treats epoch milliseconds as seconds
+runtime: The API sends milliseconds, and timedelta(seconds=stamp) reads them as seconds: a thousand times too far in the future. For a real stamp such as 1773111600000 the date is past year 9999 and the addition raises OverflowError: date value out of range. Every function that builds shifts fails with it.
+explain: The unit has to match the data: timedelta(milliseconds=stamp).
+---find---
+    return EPOCH + timedelta(seconds=stamp)
+---replace---
+    return EPOCH + timedelta(milliseconds=stamp)
+===BUG===
+type: dates_times
+summary: takes the UTC date, not the local date
+runtime: The datetimes are in UTC, so .date() gives the UTC calendar day. ana's shift that starts at 22:00 on Monday 9 March is 03:00 UTC on Tuesday, so it is filed under 10 March; her Thursday night shift lands on Friday the 13th and is paid double as a holiday shift, and her Sunday shift moves into the next ISO week. No exception.
+explain: A calendar day only means something in a time zone. Convert first: moment.astimezone(LOCAL).date().
+---find---
+    return moment.date()
+---replace---
+    return moment.astimezone(LOCAL).date()
+===BUG===
+type: types
+summary: looks for a datetime in a set of dates
+runtime: HOLIDAYS holds date objects and moment is a datetime. A datetime never equals a date, so "moment in HOLIDAYS" is always False: no shift is ever paid double, and ben's 6 holiday hours pay 6 where 12 are due. No exception.
+explain: Compare like with like: turn the moment into its local date first, local_day(moment) in HOLIDAYS.
+---find---
+    return moment in HOLIDAYS
+---replace---
+    return local_day(moment) in HOLIDAYS
+===BUG===
+type: dates_times
+summary: a shift that ends after midnight gets a negative length
+runtime: Both times are parsed onto the same day, so for "22:00" to "06:00" the end is 16 hours before the start: planned_hours("22:00", "06:00") returns -16.0 where 8.0 is right. Day shifts are correct. No exception.
+explain: A time of day carries no date. When the end is at or before the start, the shift ends on the next day, so a day has to be added to the end before subtracting.
+---find---
+    return (end - start).total_seconds() / 3600
+---replace---
+    if end <= start:
+        end += timedelta(days=1)
+    return (end - start).total_seconds() / 3600
+===BUG===
+type: dates_times
+summary: %H reads a 24-hour clock, so AM and PM are ignored
+runtime: With %H in the format, strptime takes "10" as hour 10 of 24 and %p has no effect. "2026-03-09 10:15 PM" becomes 10:15 in the morning, twelve hours early, and "12:05 AM" becomes five past noon. No exception.
+explain: %p only works together with the 12-hour code %I: "%Y-%m-%d %I:%M %p".
+---find---
+    return datetime.strptime(text, "%Y-%m-%d %H:%M %p").replace(tzinfo=LOCAL)
+---replace---
+    return datetime.strptime(text, "%Y-%m-%d %I:%M %p").replace(tzinfo=LOCAL)
+===BUG===
+type: dates_times
+summary: the lock time has no time zone, and the shifts do
+runtime: strptime returns a naive datetime. is_locked() compares it with a shift's aware start time, and Python raises TypeError: can't compare offset-naive and offset-aware datetimes.
+explain: Naive and aware datetimes cannot be compared. The docstring asks for local midnight as an aware datetime: add .replace(tzinfo=LOCAL).
+---find---
+    return datetime.strptime(day_text, "%Y-%m-%d")
+---replace---
+    return datetime.strptime(day_text, "%Y-%m-%d").replace(tzinfo=LOCAL)
+===BUG===
+type: dates_times
+summary: week numbers are not zero-padded, so the labels sort as text in the wrong order
+runtime: Week 9 becomes "2026-W9" and week 11 "2026-W11". As strings, "2026-W11" sorts before "2026-W9" because "1" comes before "9", so weekly_hours() lists ana's week 11 ahead of her week 9. No exception.
+explain: Text sorts character by character. Labels sort in time order only when every part has a fixed width: "%d-W%02d".
+---find---
+    return "%d-W%d" % (year, week)
+---replace---
+    return "%d-W%02d" % (year, week)
+===BUG===
+type: boundaries
+summary: the difference between two dates leaves out one of the end days
+runtime: (last_day - first_day).days counts the steps between the dates: Monday to Sunday gives 6, not 7. average_per_day() divides ben's 50 hours by 4 and reports 12.5 where 10.0 is right, and a one-day period divides by zero: ZeroDivisionError: float division by zero.
+explain: Counting both ends of a range needs one more than the difference: (last_day - first_day).days + 1.
+---find---
+    return (last_day - first_day).days
+---replace---
+    return (last_day - first_day).days + 1
+===END===

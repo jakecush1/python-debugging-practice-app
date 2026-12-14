@@ -1,0 +1,84 @@
+===META===
+topic: api_calls
+level: drill
+try: requests.get(API + "/customers", headers=auth(TOKEN), params={"q": "Smith & Sons"}).url
+===TITLE===
+Search customers by name
+===TASK===
+search_customers(token, name) should return only the customers whose name contains the search text, whatever characters the text holds.
+===SETUP===
+import mockhttp
+
+API = "https://api.example.test"
+TOKEN = "t0ken-123"
+CUSTOMERS = [{"id": 1, "name": "Smith & Sons"}, {"id": 2, "name": "Smith Bakery"}, {"id": 3, "name": "Jones & Smith"}, {"id": 4, "name": "Orbit Labs"}]
+
+
+def reset():
+    pass
+
+
+def _server(request):
+    if request.headers.get("Authorization") != "Bearer " + TOKEN:
+        return 401, {"error": "missing or malformed bearer token"}
+    if request.method == "GET" and request.path == "/customers":
+        text = request.query.get("q", "").strip().lower()
+        return {"customers": [c for c in CUSTOMERS if text in c["name"].lower()]}
+    return 404, {"error": "not found"}
+
+
+mockhttp.serve(_server)
+===CODE===
+import requests
+
+
+def auth(token):
+    """Return the headers every request needs."""
+    return {"Authorization": "Bearer " + token}
+
+
+def search_customers(token, name):
+    """Return the names of the customers whose name contains the text.
+
+    GET /customers takes the text in the query parameter q; it answers {"customers": [...]}.
+    """
+    resp = requests.get(API + "/customers?q=" + name, headers=auth(token))
+    resp.raise_for_status()
+    return [customer["name"] for customer in resp.json()["customers"]]
+
+
+if __name__ == "__main__":
+    print("search 'Smith & Sons':", search_customers(TOKEN, "Smith & Sons"))
+===HELPERS===
+requests (the real library)
+    Calls go to this drill's fake API. Nothing leaves the page.
+API, TOKEN
+    "https://api.example.test" and a valid token (sent as "Authorization: Bearer <TOKEN>").
+GET /customers?q=<text> -> 200 {"customers": [...]}
+    Customers whose name contains the text, ignoring case. Without q it returns everyone.
+CUSTOMERS
+    The four customers on the server. Three have "Smith" in the name; one is "Smith & Sons".
+mockhttp.calls
+    The requests received so far. mockhttp.calls[-1].url and .query show what the server saw.
+===TESTS===
+def test_search_with_an_ampersand():
+    got = search_customers(TOKEN, "Smith & Sons")
+    assert got == ["Smith & Sons"], "only one customer is called Smith & Sons, got %r" % (got,)
+
+
+def test_plain_search():
+    assert search_customers(TOKEN, "orbit") == ["Orbit Labs"], "a plain word should still work"
+
+
+def test_server_sees_the_whole_text():
+    search_customers(TOKEN, "Jones & Smith")
+    assert mockhttp.calls[-1].query.get("q") == "Jones & Smith", "the server should receive the full text in q, it got %r" % (mockhttp.calls[-1].query,)
+===BUG===
+summary: glues the search text onto the URL without encoding it
+runtime: The URL becomes /customers?q=Smith & Sons. In a query string "&" separates parameters, so the server reads q as "Smith " and treats " Sons" as a second, empty parameter. The search for "Smith & Sons" returns all three Smith customers. No exception.
+explain: Characters such as &, =, # and spaces have a meaning inside a URL and must be percent-encoded. Passing params={"q": name} lets requests do that.
+---find---
+    resp = requests.get(API + "/customers?q=" + name, headers=auth(token))
+---replace---
+    resp = requests.get(API + "/customers", headers=auth(token), params={"q": name})
+===END===

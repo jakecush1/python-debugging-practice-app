@@ -1,0 +1,147 @@
+===META===
+topic: types
+level: file
+try: normalise(get_stock())[:3]
+===TITLE===
+Stock reconciliation
+===TASK===
+reorder_report(rows) should list the skus that need reordering in numeric order, and the helpers should accept the string values the API sends.
+===SETUP===
+STOCK = [
+    {"sku": "1001", "count": "14", "reorder_at": "10"},
+    {"sku": "1002", "count": "3", "reorder_at": "5"},
+    {"sku": "1003", "count": "", "reorder_at": "2"},
+    {"sku": "1004", "count": "25", "reorder_at": "0"},
+    {"sku": "1005", "count": "9", "reorder_at": "9"},
+    {"sku": "1006", "count": None, "reorder_at": "4"},
+    {"sku": "998", "count": "1", "reorder_at": "3"},
+]
+
+
+def reset():
+    pass
+
+
+def get_stock():
+    return [dict(row) for row in STOCK]
+===CODE===
+"""Reconcile stock counts from the warehouse API."""
+
+
+def to_int(value):
+    """Convert a count from the API to an int.
+
+    Counts arrive as strings such as "14". None and "" both mean 0.
+    """
+    if value is None or value == "":
+        return 0
+    return int(value)
+
+
+def normalise(rows):
+    """Return a new list of {"sku": str, "count": int, "reorder_at": int}."""
+    items = []
+    for row in rows:
+        items.append({
+            "sku": row["sku"],
+            "count": to_int(row["count"]),
+            "reorder_at": to_int(row["reorder_at"]),
+        })
+    return items
+
+
+def find_item(items, sku):
+    """Return the item with that sku, or None if there is none.
+
+    Skus are stored as strings; callers may pass the sku as an int or a str.
+    """
+    for item in items:
+        if item["sku"] == sku:
+            return item
+    return None
+
+
+def needs_reorder(item):
+    """True when the count is at or below reorder_at.
+
+    A reorder_at of 0 means the item is never reordered.
+    """
+    if item["reorder_at"] == 0:
+        return False
+    return item["count"] <= item["reorder_at"]
+
+
+def average_count(items):
+    """Return the mean count as a float, or 0.0 when there are no items."""
+    if not items:
+        return 0.0
+    return sum(item["count"] for item in items) // len(items)
+
+
+def reorder_report(rows):
+    """Return the skus that need reordering, in ascending numeric order."""
+    items = normalise(rows)
+    return sorted(item["sku"] for item in items if needs_reorder(item))
+
+
+if __name__ == "__main__":
+    items = normalise(get_stock())
+    print("item 1002:", find_item(items, 1002))
+    print("average count:", average_count(items))
+    print("reorder:", reorder_report(get_stock()))
+===HELPERS===
+get_stock() -> list of rows
+    Seven rows from the fake warehouse API, each {"sku": str, "count": str or None, "reorder_at": str}.
+    Every value is a string, for example {"sku": "1002", "count": "3", "reorder_at": "5"}.
+    Two rows have a blank count ("" and None), and one sku ("998") has three digits.
+STOCK
+    The same seven rows as the server stores them.
+===TESTS===
+def test_find_by_int_or_str():
+    items = normalise(get_stock())
+    assert find_item(items, "1002") is not None, "a str sku should be found"
+    assert find_item(items, 1002) is not None, "an int sku should be found too"
+
+
+def test_find_missing():
+    assert find_item(normalise(get_stock()), 4242) is None, "an unknown sku should give None"
+
+
+def test_average_is_a_true_mean():
+    assert average_count([{"count": 1}, {"count": 2}]) == 1.5, "the mean of 1 and 2 is 1.5, got %r" % (average_count([{"count": 1}, {"count": 2}]),)
+    assert average_count([]) == 0.0, "no items should give 0.0"
+
+
+def test_reorder_report_order():
+    got = reorder_report(get_stock())
+    assert got == ["998", "1002", "1003", "1005", "1006"], "expected the skus to reorder in numeric order, got %r" % (got,)
+
+
+def test_blank_counts_are_zero():
+    items = normalise(get_stock())
+    assert find_item(items, "1003")["count"] == 0 and find_item(items, "1006")["count"] == 0, "blank and None counts should be 0"
+===BUG===
+summary: compares a str sku with an int argument
+runtime: find_item(items, 1002) compares "1002" == 1002 for every item. A str never equals an int in Python, so nothing matches and the function returns None. No exception.
+explain: The docstring allows the sku to arrive as an int, but the stored skus are strings. Convert the argument with str(sku) before comparing.
+---find---
+        if item["sku"] == sku:
+---replace---
+        if item["sku"] == str(sku):
+===BUG===
+summary: floor division where a float mean is promised
+runtime: The seven counts add up to 52. 52 // 7 is 7, an int, instead of 7.428... The fraction is thrown away. No exception.
+explain: // is floor division. The docstring promises the mean as a float, which is plain / division.
+---find---
+    return sum(item["count"] for item in items) // len(items)
+---replace---
+    return sum(item["count"] for item in items) / len(items)
+===BUG===
+summary: sorts numeric skus as strings
+runtime: sorted() compares the skus as text, character by character, so "998" sorts after "1006" because "9" > "1". The report is ['1002', '1003', '1005', '1006', '998'] instead of starting with '998'. No exception.
+explain: The skus are strings, so the default sort is alphabetical. Numeric order needs key=int.
+---find---
+    return sorted(item["sku"] for item in items if needs_reorder(item))
+---replace---
+    return sorted((item["sku"] for item in items if needs_reorder(item)), key=int)
+===END===

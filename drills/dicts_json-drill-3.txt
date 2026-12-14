@@ -1,0 +1,60 @@
+===META===
+topic: dicts_json
+level: drill
+try: {team: person for person, team in TEAM_OF.items()}
+===TITLE===
+Group people by team
+===TASK===
+people_by_team(team_of) should turn {person: team} into {team: [people in alphabetical order]}, keeping everyone.
+===SETUP===
+TEAM_OF = {"dev": "platform", "ana": "data", "ben": "platform", "chloe": "data", "eli": "support", "fay": "platform"}
+
+
+def reset():
+    pass
+===CODE===
+def people_by_team(team_of):
+    """Turn {person: team} into {team: [people]}.
+
+    Every person appears in their team's list, and each list is in
+    alphabetical order.
+    """
+    return {team: person for person, team in team_of.items()}
+
+
+def team_sizes(team_of):
+    """Return {team: number of people in it}."""
+    return {team: len(people) for team, people in people_by_team(team_of).items()}
+
+
+if __name__ == "__main__":
+    print("teams:", people_by_team(TEAM_OF))
+    print("sizes:", team_sizes(TEAM_OF))
+===HELPERS===
+TEAM_OF
+    Sample input: six people mapped to their team. platform has three people (ben, dev, fay), data has two (ana,
+    chloe) and support has one (eli).
+===TESTS===
+def test_everyone_is_listed():
+    got = people_by_team(TEAM_OF)
+    assert got == {"platform": ["ben", "dev", "fay"], "data": ["ana", "chloe"], "support": ["eli"]}, "teams are off: %r" % (got,)
+
+
+def test_team_sizes():
+    assert team_sizes(TEAM_OF) == {"platform": 3, "data": 2, "support": 1}, "sizes are off: %r" % (team_sizes(TEAM_OF),)
+
+
+def test_empty():
+    assert people_by_team({}) == {}, "no people means no teams"
+===BUG===
+summary: the inverted dict keeps one person per team, as a string
+runtime: A dict holds one value per key, so each person assigned to "platform" overwrites the one before. The result is {"platform": "fay", "data": "chloe", "support": "eli"}: three people are lost and the values are names, not lists. team_sizes() then measures the length of each name and reports platform as 3, data as 5 and support as 3. No exception.
+explain: Flipping keys and values only works when the values are unique. When several keys share a value, the new dict has to collect them in a list: setdefault(team, []).append(person).
+---find---
+    return {team: person for person, team in team_of.items()}
+---replace---
+    teams = {}
+    for person, team in sorted(team_of.items()):
+        teams.setdefault(team, []).append(person)
+    return teams
+===END===

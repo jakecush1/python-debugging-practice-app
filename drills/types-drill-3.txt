@@ -1,0 +1,58 @@
+===META===
+topic: types
+level: drill
+try: FORM["packs"] * 2
+===TITLE===
+Units in an order form
+===TASK===
+units_ordered(form) should return packs times 6 as an int: 18 for the sample form, which asks for 3 packs.
+===SETUP===
+FORM = {"customer": "Orbit", "packs": "3", "notes": ""}
+
+
+def reset():
+    pass
+===CODE===
+PACK_SIZE = 6
+
+
+def units_ordered(form):
+    """Return the number of units ordered, as an int: packs times PACK_SIZE.
+
+    form comes from a web form, so every value in it is text: form["packs"]
+    is a string such as "3".
+    """
+    units = form["packs"] * PACK_SIZE
+    return int(units)
+
+
+def needs_pallet(form):
+    """True when the order is for 100 units or more."""
+    return units_ordered(form) >= 100
+
+
+if __name__ == "__main__":
+    print("units:", units_ordered(FORM), "| pallet needed:", needs_pallet(FORM))
+===HELPERS===
+FORM
+    A sample order as the web form sends it: {"customer": "Orbit", "packs": "3", "notes": ""}. All values are strings.
+===TESTS===
+def test_three_packs():
+    assert units_ordered(FORM) == 18, "3 packs of 6 is 18 units, got %r" % (units_ordered(FORM),)
+
+
+def test_other_sizes():
+    assert units_ordered({"packs": "10"}) == 60 and units_ordered({"packs": "0"}) == 0, "10 packs is 60 units and 0 packs is 0"
+
+
+def test_pallet():
+    assert not needs_pallet(FORM) and needs_pallet({"packs": "17"}), "18 units need no pallet, 102 units do"
+===BUG===
+summary: multiplies a string by 6, which repeats it
+runtime: form["packs"] is the string "3". "3" * 6 is "333333", and int("333333") is 333333. units_ordered(FORM) returns 333333 where 18 is right, and needs_pallet() says a 3-pack order needs a pallet. No exception.
+explain: The * operator repeats a string. Convert to a number first, then multiply: int(form["packs"]) * PACK_SIZE.
+---find---
+    units = form["packs"] * PACK_SIZE
+---replace---
+    units = int(form["packs"]) * PACK_SIZE
+===END===

@@ -1,0 +1,65 @@
+===META===
+topic: types
+level: drill
+try: get_orders()[:2]
+===TITLE===
+Newest order id
+===TASK===
+newest_order_id(orders) should return the highest order id as an int.
+===SETUP===
+ORDERS = [{"id": str(n), "total": 20.0 + n} for n in (3, 11, 7, 12, 9, 1, 10, 2)]
+
+
+def reset():
+    pass
+
+
+def get_orders():
+    return [dict(order) for order in ORDERS]
+===CODE===
+def newest_order_id(orders):
+    """Return the highest order id as an int, or None for an empty list.
+
+    Each order is a dict like {"id": "17", "total": 40.0}.
+    Ids arrive from the API as strings.
+    """
+    if not orders:
+        return None
+    return int(max(order["id"] for order in orders))
+
+
+if __name__ == "__main__":
+    orders = get_orders()
+    print("ids:", [order["id"] for order in orders])
+    print("newest order id:", newest_order_id(orders))
+===HELPERS===
+get_orders() -> list of {"id": str, "total": float}
+    Eight orders from the fake API, in no particular order. Ids are strings such as "12".
+ORDERS
+    The same eight orders as the server stores them.
+===TESTS===
+def test_highest_id():
+    got = newest_order_id(get_orders())
+    assert got == 12, "expected 12, got %r" % (got,)
+
+
+def test_two_digits_beat_one():
+    got = newest_order_id([{"id": "9"}, {"id": "10"}])
+    assert got == 10, "expected 10, got %r" % (got,)
+
+
+def test_empty_list():
+    assert newest_order_id([]) is None, "an empty list should give None"
+
+
+def test_result_is_an_int():
+    assert isinstance(newest_order_id([{"id": "5"}]), int), "the result should be an int"
+===BUG===
+summary: max() compares ids as strings
+runtime: The ids are strings, so max() compares them character by character: "9" beats "12", "11" and "10" because "9" > "1". The function returns 9 instead of 12. No exception.
+explain: Converting after max() is too late; the comparison has already happened on strings. Convert each id to int first, then take the max.
+---find---
+    return int(max(order["id"] for order in orders))
+---replace---
+    return max(int(order["id"]) for order in orders)
+===END===

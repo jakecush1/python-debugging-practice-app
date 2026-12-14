@@ -1,0 +1,371 @@
+===META===
+topic: types
+level: long
+try: normalise(get_readings()[1])
+===TITLE===
+Sensor fleet readings
+===TASK===
+fleet_summary() should turn the loosely typed sensor readings into correct temperatures, flags, names and rankings for the dashboard.
+===SETUP===
+SENSOR_NAMES = {"101": "Boiler room", "102": "Server rack", "103": "Cold store", "104": "Loading dock", "105": "Roof"}
+RAW = [
+    {"sensor_id": 101, "temp_c": "21.5", "battery": "87", "active": "true", "calibration": 0.0, "position": [48.43, -123.37]},
+    {"sensor_id": 102, "temp_c": "35,0", "battery": "64", "active": "true", "calibration": 0.3, "position": [48.43, -123.37]},
+    {"sensor_id": 103, "temp_c": "-18.0", "battery": "15", "active": "true", "calibration": None, "position": [48.45, -123.4]},
+    {"sensor_id": 104, "temp_c": None, "battery": "50", "active": "false", "calibration": 0.0, "position": [48.5, -123.3]},
+    {"sensor_id": 105, "temp_c": "9,5", "battery": "8", "active": "true", "position": [48.43, -123.37]},
+    {"sensor_id": 101, "temp_c": "22.0", "battery": "86", "active": "true", "calibration": 0.0, "position": [48.43, -123.37]},
+    {"sensor_id": 102, "temp_c": "41.2", "battery": "63", "active": "true", "calibration": 0.3, "position": [48.43, -123.37]},
+    {"sensor_id": 103, "temp_c": "-17.5", "battery": "14", "active": "false", "calibration": None, "position": [48.45, -123.4]},
+    {"sensor_id": 106, "temp_c": "19.0", "battery": "99", "active": "true", "calibration": 0.0, "position": [48.6, -123.2]},
+    {"sensor_id": 104, "temp_c": "12.0", "battery": "49", "active": "true", "calibration": 0.0, "position": [48.5, -123.3]},
+]
+
+
+def reset():
+    pass
+
+
+def get_readings():
+    return [dict(raw, position=list(raw["position"])) for raw in RAW]
+
+
+def get_sensor_names():
+    return dict(SENSOR_NAMES)
+===CODE===
+"""Clean up and summarise temperature readings from a sensor fleet.
+
+The ingest API is loosely typed: numbers arrive as text, flags as the words
+"true" and "false", and optional values as null or not at all. normalise()
+turns one raw reading into a typed record; everything else works on those.
+"""
+
+DEFAULT_CALIBRATION = 0.5
+LOW_BATTERY = 20
+BASE_POSITION = (48.43, -123.37)
+
+
+def to_float(text):
+    """Convert temperature text to a float.
+
+    Accepts "21.5" and "21,5" (older firmware writes a decimal comma).
+    None stays None.
+    """
+    if text is None:
+        return None
+    return float(text)
+
+
+def parse_active(value):
+    """Return True when the sensor reported itself active.
+
+    The API sends the words "true" and "false", not JSON booleans.
+    """
+    return bool(value)
+
+
+def calibration_of(raw):
+    """Return the calibration offset to add to a raw temperature.
+
+    A missing or null calibration means the sensor was never calibrated:
+    use DEFAULT_CALIBRATION. A calibration of 0.0 is a real setting that
+    means "no correction".
+    """
+    return raw.get("calibration") or DEFAULT_CALIBRATION
+
+
+def normalise(raw):
+    """Turn one raw reading into a typed record.
+
+    Keys: sensor_id (int), temp_c (the calibrated temperature as a float
+    rounded to 2 places, or None when the sensor sent none), battery (int
+    percent), active (bool) and position ([lat, lon] as the API sends it).
+    """
+    temp = to_float(raw["temp_c"])
+    if temp is not None:
+        temp = round(temp + calibration_of(raw), 2)
+    return {
+        "sensor_id": raw["sensor_id"],
+        "temp_c": temp,
+        "battery": int(raw["battery"]),
+        "active": parse_active(raw["active"]),
+        "position": raw["position"],
+    }
+
+
+def load_readings():
+    """Return every reading from get_readings(), normalised."""
+    return [normalise(raw) for raw in get_readings()]
+
+
+def sensor_name(names, sensor_id):
+    """Return the display name for a sensor id, or "unknown".
+
+    names is the mapping from the fleet's config file. It was parsed from
+    JSON, so its keys are strings such as "101".
+    """
+    return names.get(sensor_id, "unknown")
+
+
+def active_readings(readings):
+    """Return the readings from sensors that reported themselves active."""
+    return [reading for reading in readings if reading["active"]]
+
+
+def with_temperature(readings):
+    """Return the readings that carry a temperature."""
+    return [reading for reading in readings if reading["temp_c"] is not None]
+
+
+def average_temp(readings):
+    """Return the mean temperature rounded to 1 place, ignoring readings without one.
+
+    Returns None when no reading has a temperature.
+    """
+    temps = [reading["temp_c"] for reading in with_temperature(readings)]
+    if not temps:
+        return None
+    return round(sum(temps) / len(temps), 1)
+
+
+def coldest_first(readings):
+    """Return the readings sorted by temperature, coldest first.
+
+    Readings with no temperature (None) go at the end.
+    """
+    return sorted(readings, key=lambda reading: reading["temp_c"])
+
+
+def hottest(readings):
+    """Return the reading with the highest temperature, or None if none has one."""
+    measured = with_temperature(readings)
+    if not measured:
+        return None
+    return max(measured, key=lambda reading: reading["temp_c"])
+
+
+def low_battery(readings, threshold=LOW_BATTERY):
+    """Return the ids of sensors with any reading below threshold percent, sorted, no repeats."""
+    return sorted({reading["sensor_id"] for reading in readings if reading["battery"] < threshold})
+
+
+def at_base(reading):
+    """True when the reading was taken at BASE_POSITION."""
+    return reading["position"] == BASE_POSITION
+
+
+def base_sensors(readings):
+    """Return the ids of the sensors that reported from the base, sorted, no repeats."""
+    return sorted({reading["sensor_id"] for reading in readings if at_base(reading)})
+
+
+def temps_by_sensor(readings):
+    """Return {sensor_id: [temperatures in reading order]}, skipping readings without one."""
+    grouped = {}
+    for reading in with_temperature(readings):
+        grouped.setdefault(reading["sensor_id"], []).append(reading["temp_c"])
+    return grouped
+
+
+def swing(temps):
+    """Return the difference between the highest and lowest temperature, rounded to 2 places."""
+    return round(max(temps) - min(temps), 2)
+
+
+def biggest_swing(readings):
+    """Return (sensor_id, swing) for the sensor whose temperature moved the most.
+
+    A sensor with a single temperature has a swing of 0.0, and a tie goes
+    to the lower sensor id. Returns None when there are no temperatures.
+    """
+    grouped = temps_by_sensor(readings)
+    if not grouped:
+        return None
+    sensor_id = max(grouped, key=lambda key: (swing(grouped[key]), -key))
+    return sensor_id, swing(grouped[sensor_id])
+
+
+def over_limit(readings, limit):
+    """Return the active readings hotter than limit, hottest first."""
+    hot = [reading for reading in active_readings(with_temperature(readings)) if reading["temp_c"] > limit]
+    return sorted(hot, key=lambda reading: -reading["temp_c"])
+
+
+def alert_lines(readings, names, limit):
+    """Return one line per over-limit reading, such as "Server rack (102): 41.5 C"."""
+    lines = []
+    for reading in over_limit(readings, limit):
+        name = sensor_name(names, reading["sensor_id"])
+        lines.append("%s (%d): %.1f C" % (name, reading["sensor_id"], reading["temp_c"]))
+    return lines
+
+
+def battery_report(readings, names):
+    """Return "name: lowest battery%" lines for the sensors that are low on battery, by sensor id."""
+    lines = []
+    for sensor_id in low_battery(readings):
+        lowest = min(reading["battery"] for reading in readings if reading["sensor_id"] == sensor_id)
+        lines.append("%s: %d%%" % (sensor_name(names, sensor_id), lowest))
+    return lines
+
+
+def fleet_summary(readings, names):
+    """Return the summary dict the dashboard shows.
+
+    Keys: readings and active (counts), average (mean temperature of the
+    active readings), hottest (name of the sensor with the hottest active
+    reading), low_battery and at_base (sensor ids) and coldest_order (the
+    sensor id of every reading, coldest first).
+    """
+    active = active_readings(readings)
+    top = hottest(active)
+    return {
+        "readings": len(readings),
+        "active": len(active),
+        "average": average_temp(active),
+        "hottest": sensor_name(names, top["sensor_id"]) if top else None,
+        "low_battery": low_battery(readings),
+        "at_base": base_sensors(readings),
+        "coldest_order": [reading["sensor_id"] for reading in coldest_first(readings)],
+    }
+
+
+if __name__ == "__main__":
+    names = get_sensor_names()
+    print("first raw reading:", get_readings()[0])
+    readings = load_readings()
+    print("temperatures:", [reading["temp_c"] for reading in readings])
+    print("active:", len(active_readings(readings)), "of", len(readings))
+    print("alerts:", alert_lines(readings, names, 30))
+    print("battery:", battery_report(readings, names), "| biggest swing:", biggest_swing(readings))
+    print("summary:", fleet_summary(readings, names))
+===HELPERS===
+get_readings() -> list of raw readings
+    Ten readings as the ingest API sends them, for example
+    {"sensor_id": 102, "temp_c": "35,0", "battery": "64", "active": "true", "calibration": 0.3, "position": [48.43, -123.37]}.
+    temp_c is text (sometimes with a decimal comma) or None; active is the word "true" or "false";
+    calibration is a float, None, or missing; position is a [lat, lon] list.
+get_sensor_names() -> {"101": "Boiler room", ...}
+    The names from the config file. The keys are strings because the file is JSON. Sensor 106 has no name.
+RAW, SENSOR_NAMES
+    The data behind the two helpers. Print RAW[4] to see a reading with no calibration key.
+===TESTS===
+def _readings():
+    return [normalise(raw) for raw in get_readings()]
+
+
+def test_to_float_accepts_a_decimal_comma():
+    assert to_float("21.5") == 21.5 and to_float(None) is None, "plain cases are off"
+    assert to_float("21,5") == 21.5, 'to_float("21,5") should be 21.5'
+
+
+def test_parse_active_reads_the_word():
+    assert parse_active("true") is True, '"true" means active'
+    assert parse_active("false") is False, '"false" means not active, got %r' % (parse_active("false"),)
+
+
+def test_calibration_keeps_zero():
+    assert calibration_of({"calibration": 0.3}) == 0.3 and calibration_of({"calibration": None}) == 0.5 and calibration_of({}) == 0.5, "null or missing means the default"
+    assert calibration_of({"calibration": 0.0}) == 0.0, "a calibration of 0.0 is a real value, got %r" % (calibration_of({"calibration": 0.0}),)
+
+
+def test_normalise():
+    raw = get_readings()
+    assert normalise(raw[0]) == {"sensor_id": 101, "temp_c": 21.5, "battery": 87, "active": True, "position": [48.43, -123.37]}, "first reading is off: %r" % (normalise(raw[0]),)
+    assert normalise(raw[2])["temp_c"] == -17.5 and normalise(raw[3])["temp_c"] is None and normalise(raw[3])["active"] is False, "readings 3 and 4 are off"
+
+
+def test_sensor_name_uses_string_keys():
+    names = get_sensor_names()
+    assert sensor_name(names, 102) == "Server rack", "sensor 102 is the server rack, got %r" % (sensor_name(names, 102),)
+    assert sensor_name(names, 106) == "unknown", "sensor 106 has no name"
+
+
+def test_coldest_first_puts_none_last():
+    got = [reading["sensor_id"] for reading in coldest_first(_readings())]
+    assert got == [103, 103, 105, 104, 106, 101, 101, 102, 102, 104], "coldest-first order is off: %r" % (got,)
+
+
+def test_at_base():
+    readings = _readings()
+    assert at_base(readings[0]) and not at_base(readings[2]), "the first reading is at the base, the third is not"
+    assert base_sensors(readings) == [101, 102, 105], "base sensors should be 101, 102 and 105, got %r" % (base_sensors(readings),)
+
+
+def test_averages_and_rankings():
+    readings = _readings()
+    assert average_temp(active_readings(readings)) == 18.0 and average_temp([]) is None, "average is off: %r" % (average_temp(active_readings(readings)),)
+    assert hottest(readings)["temp_c"] == 41.5 and biggest_swing(readings) == (102, 6.2) and low_battery(readings) == [103, 105], "hottest, swing or low_battery is off"
+
+
+def test_alerts_and_battery_report():
+    readings, names = _readings(), get_sensor_names()
+    assert alert_lines(readings, names, 30) == ["Server rack (102): 41.5 C", "Server rack (102): 35.3 C"], "alerts are off: %r" % (alert_lines(readings, names, 30),)
+    assert battery_report(readings, names) == ["Cold store: 14%", "Roof: 8%"], "battery report is off"
+
+
+def test_fleet_summary():
+    got = fleet_summary(_readings(), get_sensor_names())
+    assert got == {"readings": 10, "active": 8, "average": 18.0, "hottest": "Server rack", "low_battery": [103, 105], "at_base": [101, 102, 105],
+                   "coldest_order": [103, 103, 105, 104, 106, 101, 101, 102, 102, 104]}, "summary is off: %r" % (got,)
+===REVIEW===
+purpose: A data-cleaning module for sensor readings: normalise() converts each loosely typed raw reading (numbers as text, flags as words, optional calibration) into a typed record, and the other functions rank, filter and summarise those records for a dashboard.
+better: Do every conversion in normalise, including position to a tuple, so later code never has to ask what type a field is; give the record a dataclass with type hints and run a type checker.
+better: Reject or quarantine bad readings (unknown flag words, unparseable numbers) with a clear error, and count how many were dropped.
+better: Convert the names mapping to int keys once when the config is loaded.
+===BUG===
+type: parsing
+summary: float() cannot read a decimal comma
+runtime: The second reading has temp_c "35,0". float("35,0") raises ValueError: could not convert string to float: '35,0', so load_readings() stops at that reading.
+explain: The docstring says older firmware writes a decimal comma. Replace the comma with a dot before converting.
+---find---
+    return float(text)
+---replace---
+    return float(text.replace(",", "."))
+===BUG===
+type: types
+summary: bool("false") is True
+runtime: bool() of any non-empty string is True, so parse_active("false") returns True. Every reading counts as active: the summary shows 10 active instead of 8 and the average includes the inactive cold-store reading. No exception.
+explain: Truthiness tests whether the string is empty, not what it says. Compare the text: value.lower() == "true".
+---find---
+    return bool(value)
+---replace---
+    return str(value).lower() == "true"
+===BUG===
+type: types
+summary: "or" replaces a calibration of 0.0 with the default
+runtime: 0.0 is falsy, so 0.0 or 0.5 evaluates to 0.5. Sensors calibrated to "no correction" get half a degree added: the first reading becomes 22.0 instead of 21.5. No exception.
+explain: "x or default" swaps in the default for every falsy value, including a legitimate 0. Only None (or a missing key) should fall back, so test for None.
+---find---
+    return raw.get("calibration") or DEFAULT_CALIBRATION
+---replace---
+    value = raw.get("calibration")
+    return DEFAULT_CALIBRATION if value is None else value
+===BUG===
+type: types
+summary: looks up an int id in a dict whose keys are strings
+runtime: names has keys like "102" while sensor_id is the int 102. names.get(102, "unknown") finds nothing, so every sensor is called "unknown": alerts read "unknown (102): 41.5 C". No exception.
+explain: 102 and "102" are different keys. JSON object keys are always strings, so convert the id for the lookup: names.get(str(sensor_id), "unknown").
+---find---
+    return names.get(sensor_id, "unknown")
+---replace---
+    return names.get(str(sensor_id), "unknown")
+===BUG===
+type: types
+summary: sorts temperatures that include None
+runtime: One reading has temp_c None. sorted() has to compare None with a float and raises TypeError: '<' not supported between instances of 'NoneType' and 'float'.
+explain: None cannot be ordered against numbers. The key has to place missing values explicitly, for example a tuple whose first item says whether the temperature is missing.
+---find---
+    return sorted(readings, key=lambda reading: reading["temp_c"])
+---replace---
+    return sorted(readings, key=lambda reading: (reading["temp_c"] is None, 0.0 if reading["temp_c"] is None else reading["temp_c"]))
+===BUG===
+type: types
+summary: compares a list from JSON with a tuple
+runtime: reading["position"] is the list [48.43, -123.37] and BASE_POSITION is the tuple (48.43, -123.37). A list never equals a tuple, so at_base() is False for every reading and base_sensors() returns []. No exception.
+explain: Equal contents are not enough: the types have to match too. Convert one side: tuple(reading["position"]) == BASE_POSITION.
+---find---
+    return reading["position"] == BASE_POSITION
+---replace---
+    return tuple(reading["position"]) == BASE_POSITION
+===END===

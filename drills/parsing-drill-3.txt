@@ -1,0 +1,55 @@
+===META===
+topic: parsing
+level: drill
+try: "www.web-tools.org".lstrip("www.")
+===TITLE===
+Short host names
+===TASK===
+short_host(url) should return the host without a leading "www.", and leave every other host exactly as it is.
+===SETUP===
+URLS = ["https://www.example.org/about", "https://www.web-tools.org/", "https://wiki.example.org/Main", "https://shop.example.org/cart"]
+
+
+def reset():
+    pass
+===CODE===
+def host_of(url):
+    """Return the host part of a URL: "https://www.example.org/x" gives "www.example.org"."""
+    return url.split("//", 1)[1].split("/", 1)[0]
+
+
+def short_host(url):
+    """Return the host without "www." in front.
+
+    "https://www.example.org/x" gives "example.org". A host that does
+    not start with "www." is returned unchanged.
+    """
+    return host_of(url).lstrip("www.")
+
+
+if __name__ == "__main__":
+    for url in URLS:
+        print(short_host(url))
+===HELPERS===
+URLS
+    Four sample URLs. Their hosts are www.example.org, www.web-tools.org, wiki.example.org and shop.example.org.
+===TESTS===
+def test_removes_www():
+    assert short_host(URLS[0]) == "example.org", "www.example.org should become example.org"
+
+
+def test_only_the_prefix_goes():
+    assert short_host(URLS[1]) == "web-tools.org", "www.web-tools.org should become web-tools.org, got %r" % (short_host(URLS[1]),)
+
+
+def test_other_hosts_are_unchanged():
+    assert short_host(URLS[2]) == "wiki.example.org" and short_host(URLS[3]) == "shop.example.org", "hosts without www. should come back unchanged, got %r" % (short_host(URLS[2]),)
+===BUG===
+summary: lstrip("www.") removes any leading w and . characters, not the prefix
+runtime: The argument of lstrip() is a set of characters. It keeps removing characters from the left as long as they are "w" or ".". "www.web-tools.org" loses its "www." and then the "w" of "web" too, giving "eb-tools.org", and "wiki.example.org" becomes "iki.example.org". No exception.
+explain: strip, lstrip and rstrip work on characters, not on a word. To remove a prefix, use removeprefix("www.") or test with startswith() and slice.
+---find---
+    return host_of(url).lstrip("www.")
+---replace---
+    return host_of(url).removeprefix("www.")
+===END===

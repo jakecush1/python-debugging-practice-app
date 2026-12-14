@@ -1,0 +1,160 @@
+===META===
+topic: batching
+level: file
+try: remove_batch(EMAILS[:3])
+===TITLE===
+Bulk unsubscribe
+===TASK===
+unsubscribe_all(emails) should remove every address once, five per call, and report how many were removed and how many the list did not know.
+===SETUP===
+MAX_BATCH = 5
+SUBSCRIBERS = set()
+CALLS = []
+EMAILS = ["ana@x.test", "ben@x.test", "chloe@x.test", "dev@x.test", "eli@x.test", "fay@x.test", "ana@x.test",
+          "gus@x.test", "hal@x.test", "ivy@x.test", "nobody@x.test", "jo@x.test", "ben@x.test"]
+
+
+def reset():
+    SUBSCRIBERS.clear()
+    SUBSCRIBERS.update(email for email in EMAILS if email != "nobody@x.test")
+    SUBSCRIBERS.add("stays@x.test")
+    CALLS.clear()
+
+
+def get_settings():
+    return {"batch_size": "5", "list": "newsletter"}
+
+
+def remove_batch(batch):
+    if len(CALLS) > 100:
+        raise RuntimeError("remove_batch called more than 100 times (infinite loop?)")
+    if not batch or len(batch) > MAX_BATCH:
+        raise ValueError("remove_batch takes 1 to %d addresses, got %d" % (MAX_BATCH, len(batch)))
+    CALLS.append(list(batch))
+    known = [email for email in batch if email in SUBSCRIBERS]
+    SUBSCRIBERS.difference_update(known)
+    return {"removed": len(known), "unknown": len(batch) - len(known)}
+
+
+reset()
+===CODE===
+"""Remove a list of addresses from the newsletter.
+
+remove_batch(batch) takes at most 5 addresses per call and answers
+{"removed": n, "unknown": n}. An address that is not on the list (or was
+already removed) counts as unknown.
+"""
+
+
+def batch_size():
+    """Return the batch size from the settings, as an int."""
+    return get_settings()["batch_size"]
+
+
+def unique(emails):
+    """Return the addresses without repeats, keeping the first of each in order."""
+    return list(dict.fromkeys(emails))
+
+
+def batches(emails, size):
+    """Split the addresses into lists of at most size, in order."""
+    result = []
+    for start in range(0, len(emails), size):
+        result.append(emails[start:start + size + 1])
+    return result
+
+
+def unsubscribe_all(emails):
+    """Remove every address exactly once and return the totals.
+
+    An address that appears several times in emails is sent only once.
+    Returns {"removed": n, "unknown": n, "calls": n}.
+    """
+    totals = {"removed": 0, "unknown": 0, "calls": 0}
+    for batch in batches(emails, batch_size()):
+        result = remove_batch(unique(batch))
+        totals["removed"] += result["removed"]
+        totals["unknown"] += result["unknown"]
+        totals["calls"] += 1
+    return totals
+
+
+def report(totals):
+    """Return a one-line summary of an unsubscribe run."""
+    return "%d removed, %d not on the list, %d calls" % (totals["removed"], totals["unknown"], totals["calls"])
+
+
+def still_subscribed(emails):
+    """Return the addresses from emails that are still on the list, sorted."""
+    return sorted(email for email in set(emails) if email in SUBSCRIBERS)
+
+
+if __name__ == "__main__":
+    print("batch size:", repr(batch_size()))
+    print("batches of 3:", batches(["a", "b", "c", "d", "e", "f", "g"], 3))
+    totals = unsubscribe_all(EMAILS)
+    print(report(totals))
+    print("calls:", [len(batch) for batch in CALLS], "| still subscribed:", still_subscribed(EMAILS))
+===HELPERS===
+remove_batch(batch) -> {"removed": n, "unknown": n}
+    Fake newsletter API. Takes 1 to 5 addresses; more, or none, raises ValueError. Addresses on the list are
+    removed and counted in "removed"; the rest count as "unknown".
+get_settings() -> {"batch_size": "5", "list": "newsletter"}
+    The job's settings as loaded from an environment file, so every value is text.
+EMAILS
+    Thirteen addresses to unsubscribe. ana@x.test and ben@x.test each appear twice, and nobody@x.test was never
+    subscribed: 11 different addresses, 10 of them on the list.
+SUBSCRIBERS, CALLS
+    The addresses currently on the list, and every batch the API has received.
+===TESTS===
+def test_batch_size_is_an_int():
+    assert batch_size() == 5 and isinstance(batch_size(), int), "batch_size() should be the int 5, got %r" % (batch_size(),)
+
+
+def test_batches_split_cleanly():
+    assert batches(list("abcdefg"), 3) == [["a", "b", "c"], ["d", "e", "f"], ["g"]], "7 items in threes are off: %r" % (batches(list("abcdefg"), 3),)
+    assert batches([], 3) == [] and batches(list("abc"), 3) == [["a", "b", "c"]], "empty or exact cases are off"
+
+
+def test_each_address_is_sent_once():
+    unsubscribe_all(EMAILS)
+    sent = [email for batch in CALLS for email in batch]
+    assert sorted(sent) == sorted(set(EMAILS)), "each of the 11 different addresses should be sent once, got %d: %r" % (len(sent), sent)
+
+
+def test_totals():
+    totals = unsubscribe_all(EMAILS)
+    assert totals == {"removed": 10, "unknown": 1, "calls": 3}, "totals are off: %r" % (totals,)
+    assert still_subscribed(EMAILS) == [] and "stays@x.test" in SUBSCRIBERS, "everyone in EMAILS should be gone and nobody else"
+
+
+def test_report():
+    assert report({"removed": 2, "unknown": 1, "calls": 1}) == "2 removed, 1 not on the list, 1 calls", "report is off"
+===BUG===
+type: types
+summary: the batch size from the settings is a string
+runtime: get_settings() returns {"batch_size": "5"}, text from an environment file. batch_size() passes the "5" on, and range(0, len(emails), "5") raises TypeError: 'str' object cannot be interpreted as an integer.
+explain: Settings read from files and environment variables are strings. Convert where the value enters the program: int(get_settings()["batch_size"]).
+---find---
+    return get_settings()["batch_size"]
+---replace---
+    return int(get_settings()["batch_size"])
+===BUG===
+type: batching
+summary: each slice is one item too long
+runtime: emails[start:start + size + 1] takes size + 1 items, so with a size of 5 every full batch has 6 addresses and the first address of the next batch is in both. remove_batch() rejects the first call with ValueError: remove_batch takes 1 to 5 addresses, got 6.
+explain: A slice's end is already exclusive: emails[start:start + size] holds exactly size items.
+---find---
+        result.append(emails[start:start + size + 1])
+---replace---
+        result.append(emails[start:start + size])
+===BUG===
+type: batching
+summary: repeats are removed inside each batch but not across batches
+runtime: unique() is applied to one batch at a time. ana@x.test is in the first batch and again in the second, and ben@x.test in the first and the third, so both are sent twice. The second time they are no longer on the list and count as unknown: the run reports 3 unknown where 1 is right, and sends 13 addresses in total. No exception.
+explain: De-duplication has to happen before the list is split, on the whole list. Afterwards each batch is clean by construction.
+---find---
+    for batch in batches(emails, batch_size()):
+---replace---
+    for batch in batches(unique(emails), batch_size()):
+===END===

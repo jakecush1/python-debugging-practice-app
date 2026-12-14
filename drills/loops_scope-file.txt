@@ -1,0 +1,145 @@
+===META===
+topic: loops_scope
+level: file
+try: LOGS["req-3"]
+===TITLE===
+Request log scanner
+===TASK===
+The scanner should flag only the requests that logged an error, report each request's own last status code, and build the error table with one column per hour.
+===SETUP===
+LOGS = {
+    "req-1": ["INFO start", "INFO status=200"],
+    "req-2": ["INFO start", "ERROR db timeout", "INFO status=500"],
+    "req-3": ["INFO start"],
+    "req-4": ["INFO start", "INFO status=404"],
+}
+SERVICES = ["api", "web", "jobs"]
+HOURS = [9, 10, 11, 12]
+COUNTS = {("api", 9): 2, ("api", 11): 1, ("web", 10): 4, ("jobs", 9): 1, ("jobs", 12): 3}
+
+
+def reset():
+    pass
+===CODE===
+"""Scan request logs for errors and status codes.
+
+logs maps a request id to the list of lines that request wrote, in order.
+A line starts with its level ("INFO", "ERROR"), and a finished request
+writes a line containing "status=<code>".
+"""
+
+
+def failed_requests(logs):
+    """Return the ids of the requests that logged at least one ERROR line, in order."""
+    failed = []
+    has_error = False
+    for request_id, lines in logs.items():
+        for line in lines:
+            if line.startswith("ERROR"):
+                has_error = True
+        if has_error:
+            failed.append(request_id)
+    return failed
+
+
+def last_status(logs):
+    """Return {request id: the status code from its last "status=" line}.
+
+    A request that wrote no status line is left out of the result.
+    """
+    result = {}
+    for request_id, lines in logs.items():
+        for line in lines:
+            if "status=" in line:
+                status = int(line.split("status=")[1])
+        result[request_id] = status
+    return result
+
+
+def error_table(services, hours, counts):
+    """Return one row per service with one error count per hour.
+
+    counts maps (service, hour) to a number; a missing pair counts as 0.
+    """
+    rows = []
+    for i in range(len(services)):
+        row = []
+        for j in range(len(hours)):
+            row.append(counts.get((services[i], hours[i]), 0))
+        rows.append(row)
+    return rows
+
+
+def unfinished(logs):
+    """Return the ids of the requests that never wrote a status line."""
+    return [request_id for request_id in logs if request_id not in last_status(logs)]
+
+
+if __name__ == "__main__":
+    print("failed:", failed_requests(LOGS))
+    print("last status:", last_status(LOGS), "| unfinished:", unfinished(LOGS))
+    for service, row in zip(SERVICES, error_table(SERVICES, HOURS, COUNTS)):
+        print("%-5s" % service, row)
+===HELPERS===
+LOGS
+    Four requests and their lines. req-2 logged an ERROR, req-3 never wrote a status line, and the others
+    finished with status 200 and 404.
+SERVICES, HOURS, COUNTS
+    Three services, four hours (9 to 12) and the error counts as {(service, hour): n}, for example ("web", 10): 4.
+===TESTS===
+def test_only_the_request_with_an_error():
+    assert failed_requests(LOGS) == ["req-2"], "only req-2 logged an ERROR, got %r" % (failed_requests(LOGS),)
+
+
+def test_last_status_per_request():
+    assert last_status(LOGS) == {"req-1": 200, "req-2": 500, "req-4": 404}, "statuses are off: %r" % (last_status(LOGS),)
+    assert unfinished(LOGS) == ["req-3"], "req-3 never finished, got %r" % (unfinished(LOGS),)
+
+
+def test_first_request_without_status():
+    assert last_status({"a": ["INFO start"], "b": ["INFO status=201"]}) == {"b": 201}, "a request with no status line should simply be left out"
+
+
+def test_error_table():
+    table = error_table(SERVICES, HOURS, COUNTS)
+    assert table == [[2, 0, 1, 0], [0, 4, 0, 0], [1, 0, 0, 3]], "error table is off: %r" % (table,)
+===BUG===
+type: loops_scope
+summary: the error flag is never reset for the next request
+runtime: has_error is set to False once, before the outer loop. req-2 sets it to True and nothing sets it back, so req-3 and req-4 are flagged as well although they logged no error. failed_requests(LOGS) returns ["req-2", "req-3", "req-4"]. No exception.
+explain: A flag that describes one request has to start fresh for each request. The assignment belongs inside the outer loop, before the inner one.
+---find---
+    has_error = False
+    for request_id, lines in logs.items():
+---replace---
+    for request_id, lines in logs.items():
+        has_error = False
+===BUG===
+type: loops_scope
+summary: status keeps the previous request's value when a request has none
+runtime: status is only assigned when a line contains "status=". req-3 has no such line, so the name still holds 500 from req-2 and req-3 is recorded with status 500. If the very first request has no status line, the name does not exist yet and the function raises UnboundLocalError.
+explain: A variable assigned inside an if keeps its old value on the passes where the if is false. Give it a starting value for each request, and store it only when one was found.
+---find---
+    for request_id, lines in logs.items():
+        for line in lines:
+            if "status=" in line:
+                status = int(line.split("status=")[1])
+        result[request_id] = status
+---replace---
+    for request_id, lines in logs.items():
+        status = None
+        for line in lines:
+            if "status=" in line:
+                status = int(line.split("status=")[1])
+        if status is not None:
+            result[request_id] = status
+===BUG===
+type: loops_scope
+summary: the inner loop indexes hours with the outer loop's variable
+runtime: hours[i] uses the service's position, not the column's. Every cell in a row looks up the same hour: the api row is four copies of the count for hour 9, [2, 2, 2, 2], the web row is [4, 4, 4, 4] and the jobs row [0, 0, 0, 0]. With more services than hours it would raise IndexError instead.
+explain: Inside the inner loop the column index is j. Looping over the values directly, for hour in hours, removes the chance of mixing the two indexes up.
+---find---
+            row.append(counts.get((services[i], hours[i]), 0))
+---replace---
+            row.append(counts.get((services[i], hours[j]), 0))
+===END===

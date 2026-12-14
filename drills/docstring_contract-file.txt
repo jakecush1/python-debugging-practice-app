@@ -1,0 +1,140 @@
+===META===
+topic: docstring_contract
+level: file
+try: rank_players(get_players())[:3]
+===TITLE===
+Game lobby leaderboard
+===TASK===
+The leaderboard helpers should rank players best first with ties in name order, and never change the data they are given.
+===SETUP===
+PLAYERS = [
+    {"name": "mara", "score": 310},
+    {"name": "bo", "score": 455},
+    {"name": "ines", "score": 455},
+    {"name": "kai", "score": 120},
+    {"name": "abe", "score": 310},
+    {"name": "zed", "score": 501},
+]
+
+
+def reset():
+    pass
+
+
+def get_players():
+    return [dict(player) for player in PLAYERS]
+===CODE===
+"""Leaderboard helpers for the game lobby."""
+
+
+def rank_players(players):
+    """Return a new list of players, best first.
+
+    Sorted by score, highest first. Players with the same score are in
+    alphabetical order by name. The list passed in is not changed.
+    """
+    return sorted(players, key=lambda p: (p["score"], p["name"]), reverse=True)
+
+
+def top_n(players, n):
+    """Return the names of the n best players, best first.
+
+    Returns fewer names when there are fewer than n players, and [] when
+    n is 0 or negative.
+    """
+    ranked = rank_players(players)
+    return [player["name"] for player in ranked[:n]]
+
+
+def merge_scores(old, new):
+    """Return a new dict of name -> score with new's entries added to old's.
+
+    When a name is in both, the higher score wins. Neither argument is
+    modified.
+    """
+    merged = old
+    for name, score in new.items():
+        if name not in merged or score > merged[name]:
+            merged[name] = score
+    return merged
+
+
+def score_gap(players):
+    """Return how many points separate first place from second place.
+
+    Returns 0 when there are fewer than two players.
+    """
+    ranked = rank_players(players)
+    if len(ranked) < 2:
+        return 0
+    return ranked[0]["score"] - ranked[1]["score"]
+
+
+if __name__ == "__main__":
+    players = get_players()
+    print("ranking:", [p["name"] for p in rank_players(players)])
+    print("top 3:", top_n(players, 3), "| top -1:", top_n(players, -1))
+    last_week = {"bo": 400, "kai": 200}
+    print("merged:", merge_scores(last_week, {"bo": 455, "zed": 501}), "| last week:", last_week)
+===HELPERS===
+get_players() -> list of {"name": str, "score": int}
+    A fresh copy of the six players on every call, in no particular order.
+    Two pairs are tied: bo and ines on 455, abe and mara on 310.
+PLAYERS
+    The same six players as the server stores them. Compare against it to see whether a list was changed.
+===TESTS===
+def test_ties_are_alphabetical():
+    names = [p["name"] for p in rank_players(get_players())]
+    assert names == ["zed", "bo", "ines", "abe", "mara", "kai"], "expected ties in alphabetical order, got %r" % (names,)
+
+
+def test_rank_does_not_change_the_input():
+    players = get_players()
+    rank_players(players)
+    assert players == PLAYERS, "the list passed in was reordered"
+
+
+def test_top_n_basic():
+    assert top_n(get_players(), 1) == ["zed"], "the best player is zed"
+    assert len(top_n(get_players(), 10)) == 6, "asking for more than there are should give them all"
+
+
+def test_top_n_zero_or_negative():
+    assert top_n(get_players(), 0) == [], "n == 0 should give []"
+    assert top_n(get_players(), -1) == [], "a negative n should give [], got %r" % (top_n(get_players(), -1),)
+
+
+def test_merge_keeps_the_higher_score():
+    got = merge_scores({"bo": 400, "kai": 200}, {"bo": 455, "kai": 150, "zed": 501})
+    assert got == {"bo": 455, "kai": 200, "zed": 501}, "merge result is off: %r" % (got,)
+
+
+def test_merge_leaves_its_arguments_alone():
+    old = {"bo": 400}
+    merge_scores(old, {"bo": 455, "zed": 501})
+    assert old == {"bo": 400}, "the first argument was modified: %r" % (old,)
+===BUG===
+summary: reverse=True also reverses the tie-break by name
+runtime: The scores come out highest first, but reverse=True flips the whole key, names included. The 455 tie comes out as ines, bo and the 310 tie as mara, abe, where the docstring promises bo, ines and abe, mara. No exception.
+explain: One reverse flag applies to every part of the sort key. To sort score descending and name ascending, negate the score in the key and drop reverse.
+---find---
+    return sorted(players, key=lambda p: (p["score"], p["name"]), reverse=True)
+---replace---
+    return sorted(players, key=lambda p: (-p["score"], p["name"]))
+===BUG===
+summary: a negative n slices from the end instead of giving []
+runtime: top_n(players, -1) evaluates ranked[:-1], which is every player except the last, so five names come back where the docstring promises []. No exception.
+explain: A negative slice bound counts from the end of the list. The contract says zero or negative means nothing, so the bound has to be clamped at 0.
+---find---
+    return [player["name"] for player in ranked[:n]]
+---replace---
+    return [player["name"] for player in ranked[:max(n, 0)]]
+===BUG===
+summary: merged is the caller's dict, not a copy
+runtime: merged = old makes both names refer to the same dict, so every merged[name] = score also changes the caller's last_week. After the call last_week is {'bo': 455, 'kai': 200, 'zed': 501}. The return value looks right. No exception.
+explain: Assignment never copies in Python. The docstring promises a new dict and untouched arguments, so start from dict(old).
+---find---
+    merged = old
+---replace---
+    merged = dict(old)
+===END===

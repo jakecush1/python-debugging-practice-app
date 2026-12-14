@@ -1,0 +1,133 @@
+===META===
+topic: dicts_json
+level: file
+try: get_orders()["data"]["orders"][1]
+===TITLE===
+Sales report by city
+===TASK===
+revenue_by_city(orders) should add up every order's total per city, with coupons applied where an order has one.
+===SETUP===
+import copy
+
+ORDERS = [
+    {"id": 101, "customer": {"name": "Ada", "address": {"city": "Leeds"}},
+     "items": [{"sku": "A1", "qty": 2, "price": 30}, {"sku": "B2", "qty": 1, "price": 40}],
+     "coupon": {"code": "TEN", "percent": 10}},
+    {"id": 102, "customer": {"name": "Bo", "address": {"city": "York"}},
+     "items": [{"sku": "A1", "qty": 1, "price": 30}]},
+    {"id": 103, "customer": {"name": "Cy", "address": {"city": "Leeds"}},
+     "items": [{"sku": "C3", "qty": 5, "price": 20}]},
+    {"id": 104, "customer": {"name": "Di"},
+     "items": [{"sku": "B2", "qty": 2, "price": 40}],
+     "coupon": {"code": "HALF", "percent": 50}},
+    {"id": 105, "customer": {"name": "Ed", "address": {"city": "York"}},
+     "items": [{"sku": "C3", "qty": 1, "price": 20}, {"sku": "A1", "qty": 3, "price": 30}]},
+]
+
+
+def reset():
+    pass
+
+
+def get_orders():
+    return {"data": {"orders": copy.deepcopy(ORDERS)}, "meta": {"count": len(ORDERS)}}
+===CODE===
+"""Build a sales report from the orders API response."""
+
+
+def load_orders():
+    """Return the list of orders from the API.
+
+    get_orders() returns {"data": {"orders": [...]}, "meta": {"count": N}}.
+    """
+    response = get_orders()
+    return response["data"]["orders"]
+
+
+def order_total(order):
+    """Return the order's total as a float.
+
+    The total is the sum of qty * price over the order's items, minus the
+    coupon's percentage when the order has a coupon. "coupon" is optional.
+    """
+    subtotal = 0
+    for item in order["items"]:
+        subtotal += item["qty"] * item["price"]
+    percent = order["coupon"]["percent"]
+    return subtotal * (100 - percent) / 100
+
+
+def city_of(order):
+    """Return the customer's city, or "unknown" when there is no address."""
+    customer = order.get("customer", {})
+    return customer.get("address", {}).get("city", "unknown")
+
+
+def revenue_by_city(orders):
+    """Return a dict mapping each city to the total revenue shipped there."""
+    revenue = {}
+    for order in orders:
+        city = city_of(order)
+        revenue[city] = order_total(order)
+    return revenue
+
+
+def best_city(orders):
+    """Return the (city, revenue) pair with the highest revenue."""
+    revenue = revenue_by_city(orders)
+    city = max(revenue, key=revenue.get)
+    return city, revenue[city]
+
+
+if __name__ == "__main__":
+    orders = load_orders()
+    print("orders:", len(orders))
+    print("revenue by city:", revenue_by_city(orders))
+    print("best city:", best_city(orders))
+===HELPERS===
+get_orders() -> {"data": {"orders": [...]}, "meta": {"count": 5}}
+    The fake orders API. Each order looks like
+    {"id": 101, "customer": {"name": "Ada", "address": {"city": "Leeds"}},
+     "items": [{"sku": "A1", "qty": 2, "price": 30}], "coupon": {"code": "TEN", "percent": 10}}.
+    "coupon" is present on some orders only, and one customer has no "address".
+ORDERS
+    The five orders as the server stores them. Print ORDERS[1] to see one without a coupon.
+===TESTS===
+def test_total_with_coupon():
+    assert order_total(ORDERS[0]) == 90.0, "order 101 is 100 minus 10 percent"
+
+
+def test_total_without_coupon():
+    assert order_total(ORDERS[1]) == 30.0, "order 102 has no coupon and totals 30"
+
+
+def test_revenue_adds_up_per_city():
+    two = [{"customer": {"address": {"city": "Hull"}}, "items": [{"qty": 1, "price": 10}], "coupon": {"percent": 0}},
+           {"customer": {"address": {"city": "Hull"}}, "items": [{"qty": 2, "price": 10}], "coupon": {"percent": 0}}]
+    assert revenue_by_city(two) == {"Hull": 30.0}, "two Hull orders of 10 and 20 should add up to 30, got %r" % (revenue_by_city(two),)
+
+
+def test_report_on_the_sample_data():
+    got = revenue_by_city(load_orders())
+    assert got == {"Leeds": 190.0, "York": 140.0, "unknown": 40.0}, "revenue by city is off: %r" % (got,)
+
+
+def test_best_city():
+    assert best_city(load_orders()) == ("Leeds", 190.0), "Leeds has the highest revenue"
+===BUG===
+summary: indexes the optional coupon key
+runtime: Order 101 has a coupon and works. Order 102 has no "coupon" key, so order["coupon"] raises KeyError: 'coupon' and the report stops at the second order.
+explain: The docstring says the coupon is optional, so it has to be read with .get and a default: no coupon means 0 percent off.
+---find---
+    percent = order["coupon"]["percent"]
+---replace---
+    percent = order.get("coupon", {}).get("percent", 0)
+===BUG===
+summary: assignment overwrites the city's running total
+runtime: Leeds has orders worth 90 and 100. The second assignment replaces the first, so Leeds shows 100.0 instead of 190.0, and York shows 110.0 instead of 140.0. No exception.
+explain: revenue[city] = ... stores only the latest order. To accumulate, add to what is already there: revenue.get(city, 0) + the order total.
+---find---
+        revenue[city] = order_total(order)
+---replace---
+        revenue[city] = revenue.get(city, 0) + order_total(order)
+===END===

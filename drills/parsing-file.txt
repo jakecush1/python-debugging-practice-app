@@ -1,0 +1,136 @@
+===META===
+topic: parsing
+level: file
+try: "url = https://x.test/?a=1".split("=")
+===TITLE===
+Settings file parser
+===TASK===
+load_settings(text) should read "key = value" lines into a dict, skipping blank lines and comments, keeping an "=" inside a value, and reading true/false in any capitalisation.
+===SETUP===
+TEXT = """# service settings
+name = billing-sync
+
+retries = 3
+url = https://api.example.test/v2?region=eu&mode=fast
+   # indented comment
+debug = True
+notify = YES
+dry_run = off
+"""
+
+
+def reset():
+    pass
+===CODE===
+"""Read a simple settings file.
+
+Each line is "key = value". Blank lines and lines whose first visible
+character is "#" are ignored. Everything after the first "=" belongs to
+the value, so a value may contain "=" itself.
+"""
+
+
+def parse_line(line):
+    """Split one "key = value" line into (key, value), both without surrounding spaces."""
+    key, value = line.split("=")
+    return key.strip(), value.strip()
+
+
+def parse_settings(text):
+    """Return the settings in text as a dict of strings."""
+    settings = {}
+    for line in text.splitlines():
+        if line.startswith("#"):
+            continue
+        key, value = parse_line(line)
+        settings[key] = value
+    return settings
+
+
+def as_bool(value):
+    """Return True for "true", "yes", "on" or "1" in any capitalisation, and False otherwise."""
+    return value in ("true", "yes", "on", "1")
+
+
+def as_int(value, default=0):
+    """Return value as an int, or default when it is not a whole number."""
+    try:
+        return int(value)
+    except ValueError:
+        return default
+
+
+def load_settings(text):
+    """Return the typed settings the service uses."""
+    raw = parse_settings(text)
+    return {
+        "name": raw.get("name", "unnamed"),
+        "url": raw.get("url", ""),
+        "retries": as_int(raw.get("retries", ""), default=1),
+        "debug": as_bool(raw.get("debug", "")),
+        "notify": as_bool(raw.get("notify", "")),
+        "dry_run": as_bool(raw.get("dry_run", "")),
+    }
+
+
+if __name__ == "__main__":
+    print("one line:", parse_line("retries = 3"))
+    settings = load_settings(TEXT)
+    for key in sorted(settings):
+        print("%-8s %r" % (key, settings[key]))
+===HELPERS===
+TEXT
+    A sample settings file with eight lines of content: a comment, a blank line, an indented comment, and six
+    settings. The url value contains two "=" signs, and the on/off values are written True, YES and off.
+===TESTS===
+def test_value_may_contain_equals():
+    assert parse_line("url = https://x.test/?a=1&b=2") == ("url", "https://x.test/?a=1&b=2"), "everything after the first = is the value"
+    assert parse_line("  name=  demo ") == ("name", "demo"), "spaces around key and value should go"
+
+
+def test_blank_lines_and_comments_are_skipped():
+    got = parse_settings("# top\n\na = 1\n   # indented\n\nb = 2\n")
+    assert got == {"a": "1", "b": "2"}, "expected only a and b, got %r" % (got,)
+
+
+def test_as_bool_any_capitalisation():
+    assert as_bool("true") and as_bool("True") and as_bool("YES") and as_bool("On") and as_bool("1"), "true, True, YES, On and 1 all mean True"
+    assert not as_bool("off") and not as_bool("no") and not as_bool(""), "off, no and the empty string mean False"
+
+
+def test_load_settings():
+    got = load_settings(TEXT)
+    assert got == {"name": "billing-sync", "url": "https://api.example.test/v2?region=eu&mode=fast", "retries": 3,
+                   "debug": True, "notify": True, "dry_run": False}, "settings are off: %r" % (got,)
+
+
+def test_as_int():
+    assert as_int("12") == 12 and as_int("x", default=5) == 5, "as_int is off"
+===BUG===
+type: parsing
+summary: split("=") breaks when the value contains "="
+runtime: The url line has three "=" signs, so split("=") returns four pieces. Unpacking four values into key, value raises ValueError: too many values to unpack (expected 2).
+explain: Only the first "=" separates key and value. partition("=") splits once and always returns three parts: key, _, value = line.partition("=").
+---find---
+    key, value = line.split("=")
+---replace---
+    key, _, value = line.partition("=")
+===BUG===
+type: parsing
+summary: blank lines and indented comments are parsed as settings
+runtime: Only lines that begin with "#" in the very first column are skipped. The empty line reaches parse_line(), where "".split("=") gives a single piece and the unpacking raises ValueError: not enough values to unpack (expected 2, got 1). An indented comment would fail the same way.
+explain: Decide what to skip after removing the surrounding white space: skip the line when the stripped text is empty or starts with "#".
+---find---
+        if line.startswith("#"):
+---replace---
+        if not line.strip() or line.strip().startswith("#"):
+===BUG===
+type: parsing
+summary: the true/false test is case-sensitive
+runtime: "True" and "YES" are not in the tuple of lower-case words, so as_bool() returns False for both. The sample file's debug = True and notify = YES both load as False. No exception.
+explain: Text typed by people varies in capitalisation. Normalise before comparing: value.strip().lower() in (...).
+---find---
+    return value in ("true", "yes", "on", "1")
+---replace---
+    return value.strip().lower() in ("true", "yes", "on", "1")
+===END===

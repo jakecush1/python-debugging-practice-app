@@ -1,0 +1,370 @@
+===META===
+topic: batching
+level: long
+try: [len(b) for b in batches_by_count(dedupe(EVENTS), 10)]
+===TITLE===
+Analytics event flusher
+===TASK===
+flush_report(events) should deliver each of the 43 unique events exactly once, in batches the ingest API accepts.
+===SETUP===
+MAX_BATCH = 10
+MAX_BYTES = 120
+EVENTS = [{"id": "ev-%03d" % i, "kind": ["click", "view", "purchase"][i % 3], "size": 8 + (i * 5) % 17, "user": "u%d" % (i % 6)}
+          for i in range(1, 44)]
+EVENTS.insert(10, dict(EVENTS[4]))
+RECEIVED = []
+_calls = {"send_batch": 0}
+
+
+def reset():
+    RECEIVED.clear()
+    _calls["send_batch"] = 0
+
+
+def send_batch(batch):
+    _calls["send_batch"] += 1
+    if _calls["send_batch"] > 200:
+        raise RuntimeError("send_batch called too many times (infinite loop?)")
+    if not isinstance(batch, list) or not batch:
+        raise ValueError("send_batch() needs a non-empty list")
+    if len(batch) > MAX_BATCH:
+        raise ValueError("batch too large: %d events, the limit is %d" % (len(batch), MAX_BATCH))
+    size = sum(event.get("size", 0) for event in batch)
+    if size > MAX_BYTES:
+        raise ValueError("batch too large: %d size units, the limit is %d" % (size, MAX_BYTES))
+    RECEIVED.append([dict(event) for event in batch])
+    return {"accepted": len(batch), "batch_id": len(RECEIVED)}
+===CODE===
+"""Flush buffered analytics events to the ingest API.
+
+The API takes at most 10 events and at most 120 size units per call, so
+events are packed into batches before they are sent. A batch the API
+rejects as too large is split and retried.
+"""
+
+DEFAULT_SIZE = 10
+DEFAULT_BYTES = 120
+
+
+def dedupe(events):
+    """Return the events without repeats, keeping the first of each id."""
+    seen = set()
+    unique = []
+    for event in events:
+        if event["id"] not in seen:
+            seen.add(event["id"])
+            unique.append(event)
+    return unique
+
+
+def total_size(events):
+    """Return the sum of the events' sizes."""
+    return sum(event["size"] for event in events)
+
+
+def by_user(events):
+    """Return a dict mapping each user to the list of that user's event ids."""
+    grouped = {}
+    for event in events:
+        grouped.setdefault(event["user"], []).append(event["id"])
+    return grouped
+
+
+def largest_events(events, n):
+    """Return the ids of the n largest events, largest first."""
+    ranked = sorted(events, key=lambda event: (-event["size"], event["id"]))
+    return [event["id"] for event in ranked[:n]]
+
+
+def drop_oversized(events, max_bytes):
+    """Return (kept, dropped_ids).
+
+    kept holds the events small enough to be sent on their own; dropped_ids
+    lists the ids of events that could never fit in a batch.
+    """
+    kept = []
+    dropped = []
+    for event in events:
+        if event["size"] <= max_bytes:
+            kept.append(event)
+        else:
+            dropped.append(event["id"])
+    return kept, dropped
+
+
+def clamp_size(size):
+    """Return a batch size the API accepts: at least 1, at most MAX_BATCH."""
+    return max(1, max(size, MAX_BATCH))
+
+
+def fits(batch, event, max_count, max_bytes):
+    """True if event can join batch without breaking either limit."""
+    if len(batch) + 1 > max_count:
+        return False
+    return total_size(batch) + event["size"] <= max_bytes
+
+
+def batches_by_count(events, size):
+    """Split events into batches of at most size events, in order.
+
+    Every batch except possibly the last holds exactly size events.
+    """
+    batches = []
+    current = []
+    for event in events:
+        current.append(event)
+        if len(current) > size:
+            batches.append(current)
+            current = []
+    if current:
+        batches.append(current)
+    return batches
+
+
+def batches_by_bytes(events, max_bytes):
+    """Split events into batches whose total size is at most max_bytes.
+
+    Events stay in order, and each batch is filled as far as it will go
+    before the next one is started.
+    """
+    batches = []
+    current = []
+    used = 0
+    for event in events:
+        if current and used + event["size"] > max_bytes:
+            batches.append(current)
+            current = []
+        current.append(event)
+        used += event["size"]
+    if current:
+        batches.append(current)
+    return batches
+
+
+class Buffer:
+    """Collects events as they arrive and hands them out in batches."""
+
+    def __init__(self, size):
+        self.size = size
+        self.pending = []
+        self.ready = []
+
+    def add(self, event):
+        """Add one event. A full batch moves to the ready list."""
+        self.pending.append(event)
+        if len(self.pending) == self.size:
+            self.ready.append(self.pending)
+            self.pending.clear()
+
+    def drain(self):
+        """Return every batch, full ones first, then the partial one.
+
+        The buffer is empty afterwards.
+        """
+        batches = self.ready
+        if self.pending:
+            batches.append(self.pending)
+        self.ready = []
+        self.pending = []
+        return batches
+
+
+def split_in_half(batch):
+    """Return the batch as two halves that together hold every event.
+
+    The first half gets the smaller part when the count is odd.
+    """
+    middle = len(batch) // 2
+    return batch[:middle], batch[middle + 1:]
+
+
+def send_safely(batch):
+    """Send one batch and return how many events were accepted.
+
+    If the API rejects the batch as too large, it is split in half and
+    each half is sent on its own. A single event that is still rejected
+    counts as not accepted.
+    """
+    try:
+        return send_batch(batch)["accepted"]
+    except ValueError:
+        if len(batch) <= 1:
+            return 0
+        first, second = split_in_half(batch)
+        return send_safely(first) + send_safely(second)
+
+
+def send_all(events, size=DEFAULT_SIZE):
+    """Dedupe the events, send them in batches and return the count accepted."""
+    accepted = 0
+    for batch in batches_by_count(dedupe(events), clamp_size(size)):
+        accepted += send_safely(batch)
+    return accepted
+
+
+def percent_sent(sent, total):
+    """Return the whole-number percentage of events sent, 0 when total is 0."""
+    if total == 0:
+        return 0
+    return sent // total * 100
+
+
+def kinds_summary(events):
+    """Return a dict mapping each event kind to how many events have it."""
+    summary = {}
+    for event in events:
+        summary[event["kind"]] = summary.get(event["kind"], 0) + 1
+    return summary
+
+
+def flush_report(events):
+    """Send everything and return a report dict."""
+    unique = dedupe(events)
+    accepted = send_all(events)
+    return {
+        "received": len(events),
+        "unique": len(unique),
+        "accepted": accepted,
+        "percent": percent_sent(accepted, len(unique)),
+        "kinds": kinds_summary(unique),
+    }
+
+
+if __name__ == "__main__":
+    unique = dedupe(EVENTS)
+    print("events:", len(EVENTS), "unique:", len(unique), "total size:", total_size(unique))
+    print("by count:", [len(b) for b in batches_by_count(unique, DEFAULT_SIZE)])
+    print("by bytes:", [len(b) for b in batches_by_bytes(unique, DEFAULT_BYTES)])
+    buffer = Buffer(4)
+    for event in unique[:10]:
+        buffer.add(event)
+    print("buffer:", [[e["id"][-2:] for e in b] for b in buffer.drain()])
+    print("clamped sizes:", clamp_size(3), clamp_size(25))
+    print("halves of 5:", split_in_half([1, 2, 3, 4, 5]), "| half sent:", percent_sent(21, 42))
+    report = flush_report(EVENTS)
+    print("report:", report)
+    print("batches received:", [len(b) for b in RECEIVED])
+===HELPERS===
+send_batch(batch) -> {"accepted": n, "batch_id": k}
+    Fake ingest API. Takes a non-empty list of events. Raises ValueError when the batch has more than
+    MAX_BATCH (10) events or when its sizes add up to more than MAX_BYTES (120).
+RECEIVED
+    Every batch the API has accepted so far, in order. Print [len(b) for b in RECEIVED] after a run.
+EVENTS
+    44 buffered events, each {"id": "ev-001", "kind": "click" | "view" | "purchase", "size": 8 to 24, "user": "u1"}.
+    One id appears twice, so there are 43 unique events.
+MAX_BATCH, MAX_BYTES
+    10 and 120, the API's two limits.
+===TESTS===
+def test_batches_by_count():
+    events = [{"id": i} for i in range(25)]
+    sizes = [len(b) for b in batches_by_count(events, 10)]
+    assert sizes == [10, 10, 5], "25 events in tens should be [10, 10, 5], got %r" % (sizes,)
+    assert [len(b) for b in batches_by_count(events[:20], 10)] == [10, 10], "an exact multiple should give full batches only"
+
+
+def test_batches_by_bytes_fills_each_batch():
+    events = [{"id": i, "size": 40} for i in range(7)]
+    sizes = [len(b) for b in batches_by_bytes(events, 120)]
+    assert sizes == [3, 3, 1], "7 events of size 40 under a 120 limit should pack as [3, 3, 1], got %r" % (sizes,)
+
+
+def test_buffer_keeps_every_event():
+    buf = Buffer(3)
+    for i in range(8):
+        buf.add({"id": i})
+    got = [[e["id"] for e in b] for b in buf.drain()]
+    assert got == [[0, 1, 2], [3, 4, 5], [6, 7]], "the buffer should hand back [[0, 1, 2], [3, 4, 5], [6, 7]], got %r" % (got,)
+    assert buf.drain() == [], "the buffer should be empty after drain"
+
+
+def test_split_in_half():
+    first, second = split_in_half([1, 2, 3, 4, 5])
+    assert first + second == [1, 2, 3, 4, 5] and len(first) == 2, "the halves should hold all five items, got %r and %r" % (first, second)
+    assert split_in_half([1, 2]) == ([1], [2]), "two items should split into one and one"
+
+
+def test_clamp_size():
+    assert clamp_size(3) == 3 and clamp_size(25) == MAX_BATCH and clamp_size(0) == 1, "expected 3, 10 and 1, got %r" % ((clamp_size(3), clamp_size(25), clamp_size(0)),)
+
+
+def test_percent_sent():
+    assert percent_sent(43, 43) == 100 and percent_sent(21, 42) == 50 and percent_sent(0, 0) == 0, "expected 100, 50 and 0, got %r" % ((percent_sent(43, 43), percent_sent(21, 42), percent_sent(0, 0)),)
+
+
+def test_send_all_delivers_every_unique_event_once():
+    got = send_all(EVENTS)
+    sent = [e["id"] for batch in RECEIVED for e in batch]
+    assert got == 43 and sorted(sent) == sorted({e["id"] for e in EVENTS}), "expected 43 unique events delivered once each; accepted=%r, delivered=%d" % (got, len(sent))
+
+
+def test_small_helpers():
+    events = [{"id": "a", "size": 5, "user": "u1"}, {"id": "b", "size": 9, "user": "u2"}, {"id": "c", "size": 9, "user": "u1"}]
+    assert by_user(events) == {"u1": ["a", "c"], "u2": ["b"]} and largest_events(events, 2) == ["b", "c"], "by_user or largest_events is off"
+    assert fits(events[:2], events[2], 3, 23) and not fits(events[:2], events[2], 2, 99), "fits() is off"
+    assert drop_oversized(events, 5) == ([events[0]], ["b", "c"]), "drop_oversized is off"
+===REVIEW===
+purpose: An event flusher: it de-duplicates analytics events, groups them into batches under a count limit and a byte limit, and sends them to an ingest API, splitting a batch that is rejected.
+better: Give the batch builder one implementation used for both limits, with tests at the exact limits (size, size + 1, one oversized event).
+better: Make send_safely report which events failed instead of only a count, so the caller can retry or log them.
+better: Return new lists from the helpers rather than reusing and clearing shared ones.
+===BUG===
+type: batching
+summary: clamps with max where min is needed
+runtime: clamp_size(3) returns 10 and clamp_size(25) returns 25. The inner max(size, MAX_BATCH) picks the larger of the two, so a request for 25 is passed through unchanged and the API would be sent 25 events at once.
+explain: An upper limit is applied with min: min(size, MAX_BATCH) can never exceed the limit. The outer max(1, ...) is the lower limit and is right.
+---find---
+    return max(1, max(size, MAX_BATCH))
+---replace---
+    return max(1, min(size, MAX_BATCH))
+===BUG===
+type: batching
+summary: flushes one event too late
+runtime: The batch is only moved on when it holds more than size events, so with size 10 every batch has 11. 25 events come out as [11, 11, 3] instead of [10, 10, 5], and the API rejects each 11-event batch as too large.
+explain: The check runs after the append, so the batch is full when its length equals size. The comparison has to be >=, not >.
+---find---
+        if len(current) > size:
+---replace---
+        if len(current) >= size:
+===BUG===
+type: batching
+summary: byte counter is not reset for the new batch
+runtime: After the first batch is closed, used still holds its total, so every later event looks too big for the current batch. 7 events of size 40 pack as [3, 1, 1, 1, 1] instead of [3, 3, 1]. Nothing is lost, but the batches are tiny and the request count balloons.
+explain: used tracks the size of the batch being built. When a new batch starts it has to go back to 0, in the same place where current is reset.
+---find---
+            current = []
+        current.append(event)
+        used += event["size"]
+---replace---
+            current = []
+            used = 0
+        current.append(event)
+        used += event["size"]
+===BUG===
+type: batching
+summary: clears the list it has just queued
+runtime: self.ready.append(self.pending) stores a reference to the same list, and .clear() then empties it. Every "full batch" in ready is that one list, so drain() returns the leftover events repeated: [[6, 7], [6, 7], [6, 7]] for eight events in threes. Events 0 to 5 are gone. No exception.
+explain: append does not copy. The buffer has to start a new list for the next batch (self.pending = []) and leave the queued one alone.
+---find---
+            self.pending.clear()
+---replace---
+            self.pending = []
+===BUG===
+type: batching
+summary: second half skips the middle event
+runtime: split_in_half([1, 2, 3, 4, 5]) returns ([1, 2], [4, 5]): the slice batch[middle + 1:] starts one place too far, so the event at the middle index is dropped every time a batch is split. Each split silently loses one event.
+explain: batch[:middle] stops before index middle, so the second half has to start exactly at middle: batch[middle:].
+---find---
+    return batch[:middle], batch[middle + 1:]
+---replace---
+    return batch[:middle], batch[middle:]
+===BUG===
+type: types
+summary: integer division before multiplying gives 0
+runtime: percent_sent(21, 42) computes 21 // 42 first, which is 0, then 0 * 100. Anything short of everything reports 0 percent; only a complete send reports 100.
+explain: // truncates to an int straight away. Multiply first, then divide: sent * 100 // total.
+---find---
+    return sent // total * 100
+---replace---
+    return sent * 100 // total
+===END===

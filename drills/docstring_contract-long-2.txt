@@ -1,0 +1,385 @@
+===META===
+topic: docstring_contract
+level: long
+try: free_rooms(get_bookings(), ROOMS, 660, 720)
+===TITLE===
+Meeting room bookings
+===TASK===
+The booking helpers should each do exactly what their docstring promises, so that day_summary() and the callers built on them come out right.
+===SETUP===
+ROOMS = {"Oak": 4, "Elm": 8, "Fir": 12}
+BOOKINGS = [
+    {"id": 1, "room": "Oak", "start": 540, "end": 600, "who": "ana", "cancelled": False},
+    {"id": 2, "room": "Oak", "start": 600, "end": 660, "who": "ben", "cancelled": False},
+    {"id": 3, "room": "Elm", "start": 780, "end": 840, "who": "chloe", "cancelled": False},
+    {"id": 4, "room": "Elm", "start": 810, "end": 870, "who": "dev", "cancelled": False},
+    {"id": 5, "room": "Fir", "start": 540, "end": 720, "who": "eli", "cancelled": False},
+    {"id": 6, "room": "Oak", "start": 900, "end": 960, "who": "ana", "cancelled": True},
+    {"id": 7, "room": "Fir", "start": 780, "end": 810, "who": "fay", "cancelled": False},
+    {"id": 8, "room": "Elm", "start": 600, "end": 630, "who": "ana", "cancelled": False},
+]
+
+
+def reset():
+    pass
+
+
+def get_bookings():
+    return [dict(booking) for booking in BOOKINGS]
+===CODE===
+"""Helpers for a meeting-room booking board.
+
+A booking is a dict {"id", "room", "start", "end", "who", "cancelled"}.
+Times are minutes since midnight, so 540 is 09:00, and a booking covers
+start up to but not including end. Each function's docstring is its
+contract; the callers further down rely on those promises.
+"""
+
+DAY_START = 480
+DAY_END = 1080
+
+
+def fmt(minutes):
+    """Return minutes since midnight as "HH:MM"."""
+    return "%02d:%02d" % (minutes // 60, minutes % 60)
+
+
+def duration(booking):
+    """Return the length of a booking in minutes."""
+    return booking["end"] - booking["start"]
+
+
+def list_bookings(bookings, room=None, include_cancelled=False):
+    """Return bookings sorted by start time, then by room name.
+
+    With room, only that room's bookings. Cancelled bookings are left
+    out unless include_cancelled is True.
+    """
+    rows = [booking for booking in bookings if room is None or booking["room"] == room]
+    return sorted(rows, key=lambda booking: (booking["start"], booking["room"]))
+
+
+def index_by_id(bookings):
+    """Return {booking id: booking}.
+
+    If two bookings share an id, the one that comes first in the list
+    wins and the later one is ignored.
+    """
+    return {booking["id"]: booking for booking in bookings}
+
+
+def overlaps(first, second):
+    """True when two bookings are in the same room and their times overlap.
+
+    Times are half-open: a booking that ends at 10:00 does not overlap
+    one that starts at 10:00.
+    """
+    return first["room"] == second["room"] and first["start"] <= second["end"] and second["start"] <= first["end"]
+
+
+def conflicts(bookings):
+    """Return (id, id) pairs of active bookings that overlap, lower id first, sorted."""
+    rows = list_bookings(bookings)
+    pairs = []
+    for position, first in enumerate(rows):
+        for second in rows[position + 1:]:
+            if overlaps(first, second):
+                pairs.append((min(first["id"], second["id"]), max(first["id"], second["id"])))
+    return sorted(pairs)
+
+
+def is_free(bookings, room, start, end):
+    """True when no active booking in room overlaps the slot from start to end."""
+    slot = {"room": room, "start": start, "end": end}
+    return not any(overlaps(slot, booking) for booking in list_bookings(bookings, room=room))
+
+
+def free_rooms(bookings, rooms, start, end, people=1):
+    """Return the names of the rooms that could host a meeting in the slot.
+
+    A room qualifies when it is free for the whole slot and seats at
+    least people. rooms maps a room name to its number of seats. The
+    result is a list of names in alphabetical order.
+    """
+    return filter(lambda name: rooms[name] >= people and is_free(bookings, name, start, end), sorted(rooms))
+
+
+def suggest_room(bookings, rooms, start, end, people=1):
+    """Return the first free room (alphabetically) that fits, or None when there is none."""
+    free = free_rooms(bookings, rooms, start, end, people)
+    return free[0] if free else None
+
+
+def make_booking(booking_id, room, start, minutes=60, who="guest"):
+    """Return a new booking dict that starts at start and lasts minutes.
+
+    minutes is optional: a booking made without it lasts 30 minutes.
+    The booking is not cancelled.
+    """
+    return {"id": booking_id, "room": room, "start": start, "end": start + minutes, "who": who, "cancelled": False}
+
+
+def next_id(bookings):
+    """Return an id one higher than the highest in use (1 for an empty board)."""
+    return max((booking["id"] for booking in bookings), default=0) + 1
+
+
+def add_booking(bookings, room, start, minutes=None, who="guest"):
+    """Return a new list with one more booking, or raise ValueError if the room is taken.
+
+    Without minutes the booking gets make_booking's default length.
+    """
+    if minutes is None:
+        booking = make_booking(next_id(bookings), room, start, who=who)
+    else:
+        booking = make_booking(next_id(bookings), room, start, minutes, who)
+    if not is_free(bookings, room, booking["start"], booking["end"]):
+        raise ValueError("%s is taken at %s" % (room, fmt(start)))
+    return bookings + [booking]
+
+
+def cancel(bookings, booking_id):
+    """Return a new list in which the booking with that id is marked cancelled.
+
+    The list and the dicts passed in are not changed. Raises KeyError
+    when no booking has that id.
+    """
+    if not any(booking["id"] == booking_id for booking in bookings):
+        raise KeyError(booking_id)
+    return [dict(booking, cancelled=True) if booking["id"] == booking_id else booking for booking in bookings]
+
+
+def cancel_for(bookings, who):
+    """Cancel every active booking made by who and return the resulting list.
+
+    The list passed in is not changed.
+    """
+    for booking in list_bookings(bookings):
+        if booking["who"] == who:
+            cancel(bookings, booking["id"])
+    return bookings
+
+
+def bookings_by_person(bookings):
+    """Return {who: [booking ids]} for the active bookings, ids in start order."""
+    grouped = {}
+    for booking in list_bookings(bookings):
+        grouped.setdefault(booking["who"], []).append(booking["id"])
+    return grouped
+
+
+def longest_booking(bookings):
+    """Return the active booking that lasts longest, or None when there are none.
+
+    A tie goes to the one that starts first.
+    """
+    rows = list_bookings(bookings)
+    if not rows:
+        return None
+    return max(rows, key=duration)
+
+
+def gaps(bookings, room):
+    """Return the free (start, end) stretches of the working day in a room, in order."""
+    free = []
+    cursor = DAY_START
+    for booking in list_bookings(bookings, room=room):
+        if booking["start"] > cursor:
+            free.append((cursor, booking["start"]))
+        cursor = max(cursor, booking["end"])
+    if cursor < DAY_END:
+        free.append((cursor, DAY_END))
+    return free
+
+
+def booked_minutes(bookings, room):
+    """Return the total minutes of active bookings in a room."""
+    return sum(duration(booking) for booking in list_bookings(bookings, room=room))
+
+
+def busiest_room(bookings, rooms):
+    """Return the room with the most booked minutes; a tie goes to the name that sorts first."""
+    return min(sorted(rooms), key=lambda name: -booked_minutes(bookings, name))
+
+
+def utilisation(bookings, room):
+    """Return the share of the working day (DAY_START to DAY_END) the room is booked, as a whole percent."""
+    return round(100 * booked_minutes(bookings, room) / (DAY_END - DAY_START))
+
+
+def agenda(bookings, room):
+    """Return one line per active booking in a room, such as "09:00-10:00 ana"."""
+    return ["%s-%s %s" % (fmt(booking["start"]), fmt(booking["end"]), booking["who"]) for booking in list_bookings(bookings, room=room)]
+
+
+def day_summary(bookings, rooms):
+    """Return the summary dict for the board's header.
+
+    Keys: bookings (active count), cancelled (count), conflicts (pairs),
+    busiest (room name) and free_at_noon (rooms free from 12:00 to 13:00).
+    """
+    everything = list_bookings(bookings, include_cancelled=True)
+    active = list_bookings(bookings)
+    return {
+        "bookings": len(active),
+        "cancelled": len(everything) - len(active),
+        "conflicts": conflicts(bookings),
+        "busiest": busiest_room(bookings, rooms),
+        "free_at_noon": list(free_rooms(bookings, rooms, 720, 780)),
+    }
+
+
+if __name__ == "__main__":
+    board = get_bookings()
+    print("active, in order:", [booking["id"] for booking in list_bookings(board)])
+    print("conflicts:", conflicts(board))
+    print("Oak agenda:", agenda(board, "Oak"), "| Fir is", utilisation(board, "Fir"), "% booked")
+    print("free 11:00-12:00:", list(free_rooms(board, ROOMS, 660, 720)), "| suggestion for 5 people:", suggest_room(board, ROOMS, 660, 720, people=5))
+    board = add_booking(board, "Oak", 660, who="gus")
+    print("new booking:", agenda(board, "Oak")[-1])
+    board = cancel_for(board, "ana")
+    print("after cancelling ana:", [booking["id"] for booking in list_bookings(board)])
+    print("summary:", day_summary(board, ROOMS))
+===HELPERS===
+get_bookings() -> list of bookings
+    A fresh copy of the sample board on every call: eight bookings like
+    {"id": 2, "room": "Oak", "start": 600, "end": 660, "who": "ben", "cancelled": False}.
+    Booking 6 is cancelled, bookings 1 and 2 are back to back in Oak, and bookings 3 and 4 really do overlap in Elm.
+ROOMS
+    {"Oak": 4, "Elm": 8, "Fir": 12}: each room's number of seats.
+BOOKINGS
+    The sample board as stored. Compare a list against it to see whether a function changed its input.
+Times
+    Minutes since midnight: 540 is 09:00, 600 is 10:00, 660 is 11:00, 720 is 12:00, 780 is 13:00.
+===TESTS===
+def test_list_bookings_hides_cancelled():
+    board = get_bookings()
+    assert [b["id"] for b in list_bookings(board)] == [5, 1, 8, 2, 3, 7, 4], "active bookings in order are 5, 1, 8, 2, 3, 7, 4: %r" % ([b["id"] for b in list_bookings(board)],)
+    assert [b["id"] for b in list_bookings(board, include_cancelled=True)] == [5, 1, 8, 2, 3, 7, 4, 6], "include_cancelled=True adds booking 6"
+    assert [b["id"] for b in list_bookings(board, room="Oak")] == [1, 2], "Oak has two active bookings"
+
+
+def test_index_first_wins():
+    rows = [{"id": 1, "who": "first"}, {"id": 2, "who": "only"}, {"id": 1, "who": "second"}]
+    assert index_by_id(rows)[1]["who"] == "first" and len(index_by_id(rows)) == 2, "for a repeated id the first booking should win"
+
+
+def test_back_to_back_is_not_an_overlap():
+    board = get_bookings()
+    assert not overlaps(board[0], board[1]), "09:00-10:00 and 10:00-11:00 in the same room do not overlap"
+    assert overlaps(board[2], board[3]) and not overlaps(board[0], board[4]), "13:00-14:00 and 13:30-14:30 in Elm do overlap; different rooms never do"
+    assert conflicts(board) == [(3, 4)], "the only conflict is (3, 4), got %r" % (conflicts(board),)
+
+
+def test_free_rooms_is_a_sorted_list():
+    board = get_bookings()
+    assert free_rooms(board, ROOMS, 660, 720) == ["Elm", "Oak"], "11:00-12:00 should be free in Elm and Oak, got %r" % (free_rooms(board, ROOMS, 660, 720),)
+    assert free_rooms(board, ROOMS, 660, 720, people=5) == ["Elm"] and free_rooms(board, ROOMS, 600, 660) == [], "the seat filter or a busy slot is off"
+
+
+def test_suggest_room():
+    board = get_bookings()
+    assert suggest_room(board, ROOMS, 660, 720, people=3) == "Elm" and suggest_room(board, ROOMS, 660, 720, people=13) is None, "suggest_room is off"
+
+
+def test_default_length_is_30_minutes():
+    booking = make_booking(9, "Oak", 660, who="gus")
+    assert booking["end"] == 690, "a booking made without minutes should last 30 minutes and end at 690, got %r" % (booking["end"],)
+    assert make_booking(9, "Oak", 660, 45)["end"] == 705, "an explicit length should be used"
+
+
+def test_add_booking():
+    board = add_booking(get_bookings(), "Oak", 660, who="gus")
+    assert board[-1] == {"id": 9, "room": "Oak", "start": 660, "end": 690, "who": "gus", "cancelled": False}, "new booking is off: %r" % (board[-1],)
+    try:
+        add_booking(board, "Fir", 600, 30)
+    except ValueError:
+        return
+    assert False, "booking a taken room should raise ValueError"
+
+
+def test_cancel_for_cancels_and_leaves_input_alone():
+    board = get_bookings()
+    after = cancel_for(board, "ana")
+    assert [b["id"] for b in list_bookings(after)] == [5, 2, 3, 7, 4], "ana's bookings 1 and 8 should be gone, got %r" % ([b["id"] for b in list_bookings(after)],)
+    assert board == BOOKINGS, "the list passed in was changed"
+
+
+def test_cancel_unknown_id():
+    try:
+        cancel(get_bookings(), 99)
+    except KeyError:
+        return
+    assert False, "cancelling an unknown id should raise KeyError"
+
+
+def test_minutes_and_summary():
+    board = get_bookings()
+    assert booked_minutes(board, "Fir") == 210 and utilisation(board, "Fir") == 35 and busiest_room(board, ROOMS) == "Fir", "minutes, utilisation or busiest is off"
+    assert agenda(board, "Oak") == ["09:00-10:00 ana", "10:00-11:00 ben"] and next_id(board) == 9 and next_id([]) == 1, "agenda or next_id is off"
+    assert bookings_by_person(board)["ana"] == [1, 8] and longest_booking(board)["id"] == 5 and longest_booking([]) is None, "bookings_by_person or longest_booking is off"
+    assert gaps(board, "Oak") == [(480, 540), (660, 1080)] and gaps(board, "Elm") == [(480, 600), (630, 780), (870, 1080)], "gaps is off: %r" % (gaps(board, "Oak"),)
+    assert day_summary(board, ROOMS) == {"bookings": 7, "cancelled": 1, "conflicts": [(3, 4)], "busiest": "Fir", "free_at_noon": ["Elm", "Fir", "Oak"]}, "summary is off: %r" % (day_summary(board, ROOMS),)
+===REVIEW===
+purpose: Helper functions for a meeting-room booking board: listing and indexing bookings, detecting overlaps and conflicts, finding free rooms, creating and cancelling bookings, and summarising the day.
+better: Turn each docstring sentence into a unit test, especially the edges (back-to-back bookings, the default length, a repeated id), so the contracts are checked by a machine.
+better: Make the booking a frozen dataclass and the optional arguments keyword-only, so callers cannot change a booking in place or pass arguments in the wrong position.
+better: Use datetime objects (or at least a small Time type) in place of bare minute counts, and validate that start is before end when a booking is made.
+===BUG===
+type: docstring_contract
+summary: the include_cancelled argument is never used
+runtime: The filter only looks at the room, so cancelled bookings are always returned. list_bookings(board) includes booking 6, the summary counts 8 active bookings and 0 cancelled, and a cancelled booking still blocks its room. No exception.
+explain: A parameter the body never reads is a broken promise. The filter needs the second condition: keep a booking only if it is not cancelled or include_cancelled is True.
+---find---
+    rows = [booking for booking in bookings if room is None or booking["room"] == room]
+---replace---
+    rows = [booking for booking in bookings if (room is None or booking["room"] == room) and (include_cancelled or not booking["cancelled"])]
+===BUG===
+type: docstring_contract
+summary: for a repeated id the last booking wins, not the first
+runtime: A dict comprehension assigns keys in order, so a later booking with the same id overwrites the earlier one. For ids 1, 2, 1 the index maps 1 to the third row. No exception.
+explain: The docstring says the first one wins. setdefault only stores a key that is not there yet, which keeps the first.
+---find---
+    return {booking["id"]: booking for booking in bookings}
+---replace---
+    index = {}
+    for booking in bookings:
+        index.setdefault(booking["id"], booking)
+    return index
+===BUG===
+type: boundaries
+summary: back-to-back bookings count as overlapping
+runtime: For 09:00-10:00 and 10:00-11:00 in Oak the test is 540 <= 660 and 600 <= 600, which is true. conflicts() reports (1, 2) as well as (3, 4), and a room looks busy in the hour after a meeting ends. No exception.
+explain: With half-open times, two bookings overlap only if each starts strictly before the other ends. Both comparisons need <.
+---find---
+    return first["room"] == second["room"] and first["start"] <= second["end"] and second["start"] <= first["end"]
+---replace---
+    return first["room"] == second["room"] and first["start"] < second["end"] and second["start"] < first["end"]
+===BUG===
+type: docstring_contract
+summary: returns a lazy filter object where a list is promised
+runtime: filter() returns an iterator, not a list. It never equals a list, it is truthy even when it would yield nothing, and it cannot be indexed: suggest_room() evaluates free[0] and raises TypeError: 'filter' object is not subscriptable.
+explain: The docstring promises a list. Build one, with a list comprehension or list(filter(...)).
+---find---
+    return filter(lambda name: rooms[name] >= people and is_free(bookings, name, start, end), sorted(rooms))
+---replace---
+    return [name for name in sorted(rooms) if rooms[name] >= people and is_free(bookings, name, start, end)]
+===BUG===
+type: docstring_contract
+summary: the default in the signature is 60, the documented default is 30
+runtime: make_booking(9, "Oak", 660) returns a booking that ends at 720, an hour later, where the docstring promises 30 minutes (690). add_booking() without minutes inherits the same hour. No exception.
+explain: The signature is where the default actually lives. It has to say what the docstring says: minutes=30.
+---find---
+def make_booking(booking_id, room, start, minutes=60, who="guest"):
+---replace---
+def make_booking(booking_id, room, start, minutes=30, who="guest"):
+===BUG===
+type: docstring_contract
+summary: the caller throws away the list that cancel() returns
+runtime: cancel() does not change its argument: it returns a new list. cancel_for() calls it and ignores the result, then returns the original list, so nothing is cancelled. After cancel_for(board, "ana") bookings 1 and 8 are still active. No exception.
+explain: cancel's contract is "returns a new list". The caller has to keep that result each time: bookings = cancel(bookings, booking["id"]).
+---find---
+            cancel(bookings, booking["id"])
+---replace---
+            bookings = cancel(bookings, booking["id"])
+===END===

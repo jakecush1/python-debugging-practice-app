@@ -1,0 +1,361 @@
+===META===
+topic: docstring_contract
+level: long
+try: bands(get_cart())
+===TITLE===
+Shop cart pricing
+===TASK===
+The cart helpers should each do exactly what their docstring promises, so that checkout_summary() and the callers built on them come out right.
+===SETUP===
+CART = [
+    {"sku": "MUG", "name": "Mug", "price": 12.0, "qty": 2},
+    {"sku": "LAMP", "name": "Desk lamp", "price": 100.0, "qty": 1},
+    {"sku": "PEN", "name": "Pen", "price": 3.5, "qty": 4},
+    {"sku": "BAG", "name": "Backpack", "price": 64.0, "qty": 1},
+    {"sku": "CHAIR", "name": "Chair", "price": 180.0, "qty": 1},
+    {"sku": "CUP", "name": "Cup", "price": 12.0, "qty": 1},
+]
+
+
+def reset():
+    pass
+
+
+def get_cart():
+    return [dict(item) for item in CART]
+===CODE===
+"""Pricing helpers for the shop's cart.
+
+Each function's docstring is its contract: what it takes, what it returns
+and what it promises not to do. The callers further down rely on those
+promises.
+"""
+
+FREE_SHIPPING_FROM = 50
+BUDGET_BELOW = 20
+PREMIUM_ABOVE = 100
+
+
+def clamp(value, low, high):
+    """Return value limited to the range low..high, both inclusive."""
+    return max(low, min(value, high))
+
+
+def apply_discount(price, percent):
+    """Return price reduced by percent, rounded to cents.
+
+    percent must be between 0 and 100, both inclusive: 0 changes nothing
+    and 100 makes the item free. Anything else raises ValueError.
+    """
+    if percent < 0 or percent >= 100:
+        raise ValueError("percent must be between 0 and 100, got %r" % (percent,))
+    return round(price * (100 - percent) / 100, 2)
+
+
+def line_total(item):
+    """Return quantity times price for one cart item."""
+    return item["qty"] * item["price"]
+
+
+def cart_total(items):
+    """Return the sum of the line totals, rounded to cents. 0.0 for an empty cart."""
+    return round(sum(line_total(item) for item in items), 2)
+
+
+def unit_count(items):
+    """Return the total number of units in the cart."""
+    return sum(item["qty"] for item in items)
+
+
+def average_unit_price(items):
+    """Return the mean price paid per unit, weighted by quantity.
+
+    Three units at 10 and one unit at 30 average 15.0. Returns 0.0 for an
+    empty cart.
+    """
+    if not items:
+        return 0.0
+    return cart_total(items) / len(items)
+
+
+def find_item(items, sku):
+    """Return the item with that sku, or None if the cart has none."""
+    for item in items:
+        if item["sku"] == sku:
+            return item
+    return None
+
+
+def cheapest(items):
+    """Return the item with the lowest price, or None for an empty cart."""
+    return min(items, key=lambda item: item["price"])
+
+
+def most_expensive(items, n):
+    """Return the names of the n most expensive items, dearest first."""
+    ranked = sorted(items, key=lambda item: (-item["price"], item["name"]))
+    return [item["name"] for item in ranked[:n]]
+
+
+def sort_items(items):
+    """Return a new list sorted by price, cheapest first.
+
+    Items with the same price are in name order, A to Z. The list passed
+    in is left as it was.
+    """
+    return sorted(items, key=lambda item: (item["price"], item["name"]))
+
+
+def price_band(price):
+    """Return the band a price falls in.
+
+    "budget" below 20, "standard" from 20 up to and including 100, and
+    "premium" above 100.
+    """
+    if price < BUDGET_BELOW:
+        return "budget"
+    if price < PREMIUM_ABOVE:
+        return "standard"
+    return "premium"
+
+
+def bands(items):
+    """Return a dict mapping each price band to the names of the items in it.
+
+    Names are in the order the items appear in the cart.
+    """
+    grouped = {}
+    for item in items:
+        grouped.setdefault(price_band(item["price"]), []).append(item["name"])
+    return grouped
+
+
+def total_by_band(items):
+    """Return a dict mapping each price band to the sum of its line totals."""
+    totals = {}
+    for item in items:
+        band = price_band(item["price"])
+        totals[band] = round(totals.get(band, 0.0) + line_total(item), 2)
+    return totals
+
+
+def remove_item(items, sku):
+    """Return a new list without the item that has that sku.
+
+    The list passed in is not modified. Raises KeyError if no item has
+    that sku.
+    """
+    for item in items:
+        if item["sku"] == sku:
+            items.remove(item)
+            return items
+    raise KeyError(sku)
+
+
+def update_quantity(items, sku, quantity):
+    """Set the quantity of the item with that sku, in place.
+
+    Returns True when an item was updated and False when no item has that
+    sku (nothing changes then). quantity must be 1 or more, else ValueError.
+    """
+    item = find_item(items, sku)
+    if item is None:
+        return False
+    if quantity < 1:
+        raise ValueError("quantity must be at least 1, got %r" % (quantity,))
+    item["qty"] = quantity
+    return True
+
+
+def add_to_all(items, extra):
+    """Raise the quantity of every item by extra units, in place.
+
+    Returns the number of items that were updated.
+    """
+    updated = 0
+    for item in items:
+        if update_quantity(items, item["qty"] + extra, item["sku"]):
+            updated += 1
+    return updated
+
+
+def shipping_cost(total, country="GB"):
+    """Return the shipping charge for an order total.
+
+    Free when total is FREE_SHIPPING_FROM or more. Otherwise 4.99 within
+    GB and 9.99 everywhere else.
+    """
+    if total >= FREE_SHIPPING_FROM:
+        return 0.0
+    return 4.99 if country == "GB" else 9.99
+
+
+def checkout_summary(items, percent=0, country="GB"):
+    """Return the order summary as a dict with the keys
+    "units", "subtotal", "discounted", "shipping" and "total".
+
+    The discount applies to the subtotal, shipping is worked out on the
+    discounted amount, and total is their sum rounded to cents.
+    """
+    subtotal = cart_total(items)
+    discounted = apply_discount(subtotal, percent)
+    shipping = shipping_cost(discounted, country)
+    return {
+        "units": unit_count(items),
+        "subtotal": subtotal,
+        "discounted": discounted,
+        "shipping": shipping,
+        "total": round(discounted + shipping, 2),
+    }
+
+
+def receipt_lines(items):
+    """Return one text line per item, cheapest first: "4 x Pen @ 3.50 = 14.00"."""
+    lines = []
+    for item in sort_items(items):
+        lines.append("%d x %s @ %.2f = %.2f" % (item["qty"], item["name"], item["price"], line_total(item)))
+    return lines
+
+
+if __name__ == "__main__":
+    cart = get_cart()
+    print("sorted:", [item["name"] for item in sort_items(cart)])
+    print("bands:", bands(cart))
+    print("average unit price:", average_unit_price(cart))
+    smaller = remove_item(cart, "MUG")
+    print("without the mug:", len(smaller), "items | cart still has", len(cart))
+    cart = get_cart()
+    print("updated:", add_to_all(cart, 1), "items | units now", unit_count(cart))
+    print("summary:", checkout_summary(get_cart(), percent=10))
+    print("free today:", apply_discount(80, 100), "| cheapest of nothing:", cheapest([]))
+===HELPERS===
+get_cart() -> list of items
+    A fresh copy of the sample cart on every call: six items like
+    {"sku": "PEN", "name": "Pen", "price": 3.5, "qty": 4}. Prices include 12.0 twice and exactly 100.0 once.
+CART
+    The same six items as the shop stores them. Compare a list against it to see whether a function changed its input.
+===TESTS===
+def test_discount_bounds():
+    assert apply_discount(80, 0) == 80.0 and apply_discount(80, 25) == 60.0, "0 and 25 percent are off"
+    assert apply_discount(80, 100) == 0.0, "100 percent is allowed and makes the item free"
+    for bad in (-1, 101):
+        try:
+            apply_discount(80, bad)
+        except ValueError:
+            continue
+        assert False, "a percent of %r should raise ValueError" % (bad,)
+
+
+def test_average_unit_price():
+    got = average_unit_price([{"qty": 3, "price": 10}, {"qty": 1, "price": 30}])
+    assert got == 15.0, "three units at 10 and one at 30 average 15.0, got %r" % (got,)
+    assert average_unit_price([]) == 0.0, "an empty cart averages 0.0"
+
+
+def test_cheapest():
+    assert cheapest(get_cart())["sku"] == "PEN", "the pen is the cheapest item"
+    assert cheapest([]) is None, "an empty cart should give None"
+
+
+def test_price_band_edges():
+    got = [price_band(p) for p in (19.99, 20, 100, 100.01)]
+    assert got == ["budget", "standard", "standard", "premium"], "band edges are off: %r" % (got,)
+
+
+def test_remove_item_returns_a_new_list():
+    cart = get_cart()
+    smaller = remove_item(cart, "MUG")
+    assert [i["sku"] for i in smaller] == ["LAMP", "PEN", "BAG", "CHAIR", "CUP"], "the result should hold the other five items"
+    assert len(cart) == 6, "the cart passed in was modified"
+    try:
+        remove_item(cart, "NOPE")
+    except KeyError:
+        return
+    assert False, "an unknown sku should raise KeyError"
+
+
+def test_add_to_all():
+    cart = get_cart()
+    assert add_to_all(cart, 1) == 6 and unit_count(cart) == 16, "every item should gain one unit: updated=%r" % (add_to_all(get_cart(), 1),)
+
+
+def test_update_quantity():
+    cart = get_cart()
+    assert update_quantity(cart, "PEN", 9) is True and find_item(cart, "PEN")["qty"] == 9, "the pen's quantity should be 9"
+    assert update_quantity(cart, "NOPE", 2) is False, "an unknown sku should return False"
+
+
+def test_checkout_summary():
+    got = checkout_summary(get_cart(), percent=10)
+    assert got == {"units": 10, "subtotal": 394.0, "discounted": 354.6, "shipping": 0.0, "total": 354.6}, "the summary is off: %r" % (got,)
+
+
+def test_sorting_shipping_and_receipt():
+    assert [i["name"] for i in sort_items(get_cart())] == ["Pen", "Cup", "Mug", "Backpack", "Desk lamp", "Chair"], "sort order is off"
+    assert shipping_cost(49.99) == 4.99 and shipping_cost(50) == 0.0 and shipping_cost(10, "FR") == 9.99 and clamp(7, 0, 5) == 5, "shipping or clamp is off"
+    assert receipt_lines(get_cart())[0] == "4 x Pen @ 3.50 = 14.00" and most_expensive(get_cart(), 2) == ["Chair", "Desk lamp"], "receipt or most_expensive is off"
+
+
+def test_totals_by_band():
+    assert total_by_band(get_cart()) == {"budget": 50.0, "standard": 164.0, "premium": 180.0}, "totals per band are off: %r" % (total_by_band(get_cart()),)
+===REVIEW===
+purpose: Pricing helpers for a shop cart: discounts, totals, price bands, quantity changes, shipping and the checkout summary.
+better: Write one unit test per sentence of each docstring, especially the boundaries (0, 100, empty cart).
+better: Use keyword-only arguments for update_quantity so a swapped call fails loudly.
+better: Keep money in integer cents or Decimal, and decide in one place when rounding happens.
+===BUG===
+type: docstring_contract
+summary: rejects 100 percent although the docstring allows it
+runtime: apply_discount(80, 100) hits percent >= 100 and raises ValueError: percent must be between 0 and 100, got 100. The docstring says 100 is valid and makes the item free.
+explain: "Both inclusive" means only values above 100 are out of range, so the test has to be percent > 100.
+---find---
+    if percent < 0 or percent >= 100:
+---replace---
+    if percent < 0 or percent > 100:
+===BUG===
+type: docstring_contract
+summary: divides by the number of lines, not the number of units
+runtime: The sample cart totals 394.0 across 10 units in 6 lines. The function returns 394.0 / 6 = 65.67 instead of 39.4. For three units at 10 and one at 30 it gives 30.0 instead of 15.0. No exception.
+explain: The docstring promises a per-unit mean weighted by quantity, so the divisor is unit_count(items). len(items) counts cart lines.
+---find---
+    return cart_total(items) / len(items)
+---replace---
+    return cart_total(items) / unit_count(items)
+===BUG===
+type: docstring_contract
+summary: raises on an empty cart instead of returning None
+runtime: cheapest([]) calls min() on an empty list, which raises ValueError: min() iterable argument is empty. The docstring promises None.
+explain: min() needs a default for the empty case: min(items, key=..., default=None).
+---find---
+    return min(items, key=lambda item: item["price"])
+---replace---
+    return min(items, key=lambda item: item["price"], default=None)
+===BUG===
+type: docstring_contract
+summary: a price of exactly 100 falls into premium
+runtime: price_band(100) fails the test price < 100 and falls through to "premium". The desk lamp at 100.0 is listed as premium, although the docstring says standard runs up to and including 100.
+explain: "Up to and including" needs <=. With < the boundary value lands on the wrong side.
+---find---
+    if price < PREMIUM_ABOVE:
+---replace---
+    if price <= PREMIUM_ABOVE:
+===BUG===
+type: docstring_contract
+summary: removes from the caller's list and returns that same list
+runtime: items.remove(item) deletes the mug from the list the caller passed in, and the function returns that very list. Afterwards the caller's cart has 5 items instead of 6. The return value looks right. No exception.
+explain: The docstring promises a new list and an unmodified argument. Build the result with a comprehension and leave items alone.
+---find---
+            items.remove(item)
+            return items
+---replace---
+            return [other for other in items if other is not item]
+===BUG===
+type: docstring_contract
+summary: caller passes sku and quantity in the wrong order
+runtime: update_quantity(items, sku, quantity) receives the new quantity as its sku and the sku as its quantity. No item has a sku like 3, so find_item returns None and update_quantity returns False every time. add_to_all returns 0 and no quantity changes. No exception.
+explain: update_quantity's contract is (items, sku, quantity). The call site has the last two arguments swapped, and because the function answers False for an unknown sku, the mistake stays silent.
+---find---
+        if update_quantity(items, item["qty"] + extra, item["sku"]):
+---replace---
+        if update_quantity(items, item["sku"], item["qty"] + extra):
+===END===

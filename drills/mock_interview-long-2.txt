@@ -1,0 +1,489 @@
+===META===
+topic: mock_interview
+level: long
+try: requests.get(BASE + "/tickets", headers=api_headers(), params={"status": "open", "limit": 2, "cursor": ""}).json()
+===TITLE===
+Support ticket digest
+===TASK===
+run_digest() should read every open ticket from the help-desk API, work out which are past their SLA, post the digest to the channel in messages of at most 6 lines and comment on each late ticket.
+===SETUP===
+import mockhttp
+
+API_KEY = "desk-key-123"
+BASE = "https://desk.example.test/v2"
+MAX_LIMIT = 4
+MAX_IDS = 5
+MAX_LINES = 6
+TICKETS = {}
+USERS = {1: "Ana", 2: "Ben", 3: "Chloe", 4: "Dev", 5: "Eli", 6: "Fay"}
+DIGESTS = []
+COMMENTS = {}
+_SEED = [
+    (1, "Cannot log in", "High", "6", 1, "open", {"name": "Orbit", "tier": "gold"}),
+    (2, "Invoice typo", "low", "30", 2, "open", None),
+    (3, "Export times out", "normal", "30", None, "open", {"name": "Pine", "tier": "standard"}),
+    (4, "Feature question", "low", "100", 3, "open", {"name": "Quill", "tier": "standard"}),
+    (5, "Password reset loop", "high", "2", 1, "open", {"name": "Rook", "tier": "gold"}),
+    (6, "Refund request", "normal", "5", 4, "closed", None),
+    (7, "API returns 500", "HIGH", "9", 5, "open", {"name": "Sable", "tier": "gold"}),
+    (8, "Wrong timezone", "normal", "20", 6, "open", None),
+    (9, "Slow dashboard", "normal", "48", 2, "open", {"name": "Tern", "tier": "standard"}),
+    (10, "Add a seat", "low", "3", None, "open", {"name": "Umber", "tier": "gold"}),
+    (11, "Billing address", "normal", "1", 3, "closed", None),
+    (12, "Webhook retries", "normal", "25", 4, "open", {"name": "Vale", "tier": "standard"}),
+]
+
+
+def reset():
+    TICKETS.clear()
+    DIGESTS.clear()
+    COMMENTS.clear()
+    for id_, subject, priority, age, assignee, status, customer in _SEED:
+        TICKETS[id_] = {"id": id_, "subject": subject, "priority": priority, "created_hours_ago": age,
+                        "assignee_id": assignee, "status": status, "customer": customer}
+
+
+def _server(request):
+    if request.headers.get("X-Api-Key") != API_KEY:
+        return 401, {"error": "missing or wrong X-Api-Key header"}
+    parts = [p for p in request.path.split("/") if p][1:]
+    method, q = request.method, request.query
+    if parts == ["tickets"] and method == "GET":
+        cursor = q.get("cursor", "")
+        if cursor and not (cursor.startswith("t") and cursor[1:].isdigit()):
+            return 400, {"error": "bad cursor"}
+        try:
+            limit = min(int(q.get("limit", MAX_LIMIT)), MAX_LIMIT)
+        except ValueError:
+            return 400, {"error": "limit must be a number"}
+        after = int(cursor[1:]) if cursor else 0
+        rows = [dict(t) for t in TICKETS.values() if t["id"] > after and ("status" not in q or t["status"] == q["status"])]
+        page = rows[:limit]
+        return {"tickets": page, "next_cursor": "t%d" % page[-1]["id"] if len(rows) > limit else None}
+    if parts == ["users"] and method == "GET":
+        ids = q.get("ids", "").split(",")
+        if not all(i.isdigit() for i in ids):
+            return 400, {"error": "ids must be comma-separated numbers, as in ids=1,2,3"}
+        if len(ids) > MAX_IDS:
+            return 400, {"error": "at most %d ids per request" % MAX_IDS}
+        return {"users": [{"id": int(i), "name": USERS[int(i)]} for i in ids if int(i) in USERS]}
+    if parts == ["digests"] and method == "POST":
+        body = request.json
+        lines = body.get("lines") if isinstance(body, dict) else None
+        if not isinstance(lines, list) or not lines or not body.get("channel"):
+            return 422, {"error": "channel and a non-empty lines list are required in a JSON body"}
+        if len(lines) > MAX_LINES:
+            return 413, {"error": "at most %d lines per message" % MAX_LINES}
+        DIGESTS.append({"channel": body["channel"], "lines": list(lines)})
+        return 201, {"id": len(DIGESTS)}
+    if len(parts) == 3 and parts[0] == "tickets" and parts[2] == "comments" and method == "POST":
+        if not parts[1].isdigit() or int(parts[1]) not in TICKETS:
+            return 404, {"error": "no such ticket"}
+        body = request.json
+        if not isinstance(body, dict) or not body.get("body"):
+            return 422, {"error": "body is required in a JSON body"}
+        COMMENTS.setdefault(int(parts[1]), []).append(body["body"])
+        return 201, {"id": len(COMMENTS[int(parts[1])])}
+    return 404, {"error": "no such route: %s %s" % (method, request.path)}
+
+
+mockhttp.serve(_server)
+reset()
+===CODE===
+"""Daily digest of open support tickets.
+
+The job reads the open tickets from the help-desk API, decides which are
+past their SLA, looks up who they are assigned to, posts a digest to a chat
+channel and leaves a comment on every late ticket. Every request needs the
+"X-Api-Key" header.
+"""
+import requests
+
+PAGE_LIMIT = 4
+FIRST_PAGE = ""
+PRIORITIES = ["high", "normal", "low"]
+SLA_HOURS = {"high": 4, "normal": 24, "low": 72}
+
+
+def api_headers():
+    """Return the headers every request needs."""
+    return {"X-Api-Key": API_KEY, "Accept": "application/json"}
+
+
+def fetch_open_tickets():
+    """Return every open ticket as the API sends it, oldest id first.
+
+    GET /tickets answers {"tickets": [...], "next_cursor": "..."}. Pass the
+    cursor back to get the following page; an empty cursor means the first
+    page, and next_cursor is null on the last one.
+    """
+    tickets = []
+    cursor = FIRST_PAGE
+    while cursor:
+        params = {"status": "open", "limit": PAGE_LIMIT, "cursor": cursor}
+        resp = requests.get(BASE + "/tickets", headers=api_headers(), params=params)
+        resp.raise_for_status()
+        body = resp.json()
+        tickets.extend(body["tickets"])
+        cursor = body["next_cursor"]
+    return tickets
+
+
+def customer_tier(raw):
+    """Return the customer's tier, or "standard" when the ticket has no customer."""
+    return (raw.get("customer") or {}).get("tier", "standard")
+
+
+def normalise(raw):
+    """Turn one raw ticket into the record the rest of this module uses.
+
+    The result has id (int), subject, priority in lower case, age_hours as
+    an int (the API sends created_hours_ago as text), assignee_id (an int
+    or None) and tier.
+    """
+    return {
+        "id": raw["id"],
+        "subject": raw["subject"],
+        "priority": raw["priority"].lower(),
+        "age_hours": raw["created_hours_ago"],
+        "assignee_id": raw["assignee_id"],
+        "tier": customer_tier(raw),
+    }
+
+
+def hours_left(ticket):
+    """Return the hours until the ticket's SLA runs out; negative once it is late."""
+    return SLA_HOURS[ticket["priority"]] - ticket["age_hours"]
+
+
+def is_breached(ticket):
+    """True when the ticket is past its SLA."""
+    return hours_left(ticket) < 0
+
+
+def breached(tickets):
+    """Return the tickets past their SLA, the most overdue first."""
+    late = [ticket for ticket in tickets if is_breached(ticket)]
+    return sorted(late, key=hours_left)
+
+
+def group_by_priority(tickets):
+    """Return {"high": [...], "normal": [...], "low": [...]}.
+
+    All three keys are always present: a priority with no tickets maps to
+    an empty list. Tickets keep their input order inside each list.
+    """
+    groups = {}
+    for ticket in tickets:
+        groups.setdefault(ticket["priority"], []).append(ticket)
+    return groups
+
+
+def unassigned(tickets):
+    """Return the tickets nobody is assigned to."""
+    return [ticket for ticket in tickets if ticket["assignee_id"] is None]
+
+
+def assignee_ids(tickets):
+    """Return the ids of everyone with at least one ticket, sorted, no repeats."""
+    return sorted({ticket["assignee_id"] for ticket in tickets if ticket["assignee_id"] is not None})
+
+
+def workload(tickets):
+    """Return {assignee_id: number of tickets}, leaving out unassigned tickets."""
+    counts = {}
+    for ticket in tickets:
+        if ticket["assignee_id"] is not None:
+            counts[ticket["assignee_id"]] = counts.get(ticket["assignee_id"], 0) + 1
+    return counts
+
+
+def fetch_users(user_ids):
+    """Return the user records for the given ids.
+
+    GET /users?ids=1,2,3 takes the ids comma-separated, at most MAX_IDS
+    per request, and answers {"users": [{"id": 1, "name": "Ana"}, ...]}.
+    """
+    users = []
+    for start in range(0, len(user_ids), MAX_IDS):
+        chunk = user_ids[start:start + MAX_IDS]
+        resp = requests.get(BASE + "/users", headers=api_headers(), params={"ids": ",".join(chunk)})
+        resp.raise_for_status()
+        users.extend(resp.json()["users"])
+    return users
+
+
+def names_by_id(user_ids):
+    """Return {user id: name} for the given ids."""
+    return {user["id"]: user["name"] for user in fetch_users(user_ids)}
+
+
+def busiest(tickets, names):
+    """Return the name of the person with the most tickets, or None if nobody has any.
+
+    A tie goes to the lower user id.
+    """
+    counts = workload(tickets)
+    if not counts:
+        return None
+    top = min(counts, key=lambda user_id: (-counts[user_id], user_id))
+    return names.get(top, "user %d" % top)
+
+
+def ticket_line(ticket, names):
+    """Return one digest line such as "#7 [high] API returns 500 (Eli, 5h over)"."""
+    who = names.get(ticket["assignee_id"], "unassigned")
+    left = hours_left(ticket)
+    state = "%dh over" % -left if left < 0 else "%dh left" % left
+    return "#%d [%s] %s (%s, %s)" % (ticket["id"], ticket["priority"], ticket["subject"], who, state)
+
+
+def digest_lines(tickets, names):
+    """Return the digest: a summary line, then a heading and the tickets for each priority."""
+    groups = group_by_priority(tickets)
+    lines = ["%d open tickets, %d past SLA" % (len(tickets), len(breached(tickets)))]
+    for priority in PRIORITIES:
+        lines.append("%s (%d)" % (priority.upper(), len(groups[priority])))
+        lines.extend(ticket_line(ticket, names) for ticket in groups[priority])
+    return lines
+
+
+def post_digest(channel, lines):
+    """Post one message to the channel and return its id.
+
+    POST /digests takes a JSON body {"channel": ..., "lines": [...]} with
+    at most MAX_LINES lines and answers 201 with {"id": n}.
+    """
+    resp = requests.post(BASE + "/digests", headers={"Content-Type": "application/json"}, json={"channel": channel, "lines": lines})
+    resp.raise_for_status()
+    return resp.json()["id"]
+
+
+def send_digest(channel, lines):
+    """Post all the lines, in order, at most MAX_LINES per message.
+
+    Returns the number of messages posted.
+    """
+    messages = 0
+    for start in range(0, len(lines), MAX_LINES):
+        post_digest(channel, lines[:MAX_LINES])
+        messages += 1
+    return messages
+
+
+def add_comment(ticket_id, text):
+    """Add a comment to a ticket and return the comment's id.
+
+    POST /tickets/<id>/comments takes a JSON body {"body": ...} and
+    answers 201 with {"id": n}.
+    """
+    resp = requests.post("%s/tickets/%d/comments" % (BASE, ticket_id), headers=api_headers(), params={"body": text})
+    resp.raise_for_status()
+    return resp.json()["id"]
+
+
+def nudge_breached(tickets):
+    """Comment on every ticket past its SLA and return how many were nudged."""
+    late = breached(tickets)
+    for ticket in late:
+        add_comment(ticket["id"], "Past SLA by %d hours." % -hours_left(ticket))
+    return len(late)
+
+
+def gold_breaches(tickets):
+    """Return the ids of late tickets from gold-tier customers, most overdue first."""
+    return [ticket["id"] for ticket in breached(tickets) if ticket["tier"] == "gold"]
+
+
+def run_digest(channel):
+    """Run the whole job and return a report dict.
+
+    Keys: open (count), breached and unassigned (ticket ids), busiest (a
+    name), messages (how many digest messages were posted) and nudged
+    (how many late tickets got a comment).
+    """
+    tickets = [normalise(raw) for raw in fetch_open_tickets()]
+    names = names_by_id(assignee_ids(tickets))
+    return {
+        "open": len(tickets),
+        "breached": [ticket["id"] for ticket in breached(tickets)],
+        "unassigned": [ticket["id"] for ticket in unassigned(tickets)],
+        "busiest": busiest(tickets, names),
+        "messages": send_digest(channel, digest_lines(tickets, names)),
+        "nudged": nudge_breached(tickets),
+    }
+
+
+if __name__ == "__main__":
+    raw_tickets = fetch_open_tickets()
+    print("open tickets:", [raw["id"] for raw in raw_tickets])
+    tickets = [normalise(raw) for raw in raw_tickets]
+    print("by priority:", {priority: len(group) for priority, group in group_by_priority(tickets).items()})
+    print("late:", [(ticket["id"], hours_left(ticket)) for ticket in breached(tickets)])
+    print("names:", names_by_id(assignee_ids(tickets)))
+    print("report:", run_digest("support-leads"))
+    for message in DIGESTS:
+        print("--- message with %d lines" % len(message["lines"]))
+        print("\n".join(message["lines"]))
+    print("comments on:", sorted(COMMENTS))
+===HELPERS===
+requests (the real library)
+    Calls go to this drill's fake help-desk API. Nothing leaves the page.
+BASE, API_KEY
+    "https://desk.example.test/v2" and a valid key. Every request needs the header "X-Api-Key: <API_KEY>" (else 401).
+GET /tickets                 -> 200 {"tickets": [...], "next_cursor": "t4" or None}
+                                query parameters: status, limit (at most 4), cursor ("" or absent = first page)
+GET /users?ids=1,2,3         -> 200 {"users": [{"id": 1, "name": "Ana"}, ...]}; at most 5 ids, comma-separated, else 400
+POST /digests                -> 201 {"id": n}; JSON body {"channel": ..., "lines": [...]}, 1 to 6 lines (413 above 6)
+POST /tickets/<id>/comments  -> 201 {"id": n}; JSON body {"body": ...}; 422 without it
+TICKETS
+    The API's data: {id: ticket}, 12 tickets, 10 of them open. A raw ticket looks like
+    {"id": 7, "subject": "API returns 500", "priority": "HIGH", "created_hours_ago": "9", "assignee_id": 5,
+     "status": "open", "customer": {"name": "Sable", "tier": "gold"}}. customer and assignee_id can be None.
+USERS, DIGESTS, COMMENTS
+    {user id: name}; every digest message posted so far; and {ticket id: [comment texts]}.
+MAX_IDS, MAX_LINES
+    5 and 6: the API's limits for ids per user lookup and lines per digest message.
+mockhttp.calls
+    The requests received so far: mockhttp.calls[-1].method, .url, .headers, .json.
+===TESTS===
+_OPEN = [1, 2, 3, 4, 5, 7, 8, 9, 10, 12]
+
+
+def _tickets():
+    return [normalise(TICKETS[i]) for i in _OPEN]
+
+
+def test_fetch_reads_every_page():
+    got = [raw["id"] for raw in fetch_open_tickets()]
+    assert got == _OPEN, "expected the 10 open tickets, got ids %r" % (got,)
+
+
+def test_normalise_types():
+    record = normalise(TICKETS[7])
+    assert record["priority"] == "high" and record["tier"] == "gold", "priority or tier is off: %r" % (record,)
+    assert record["age_hours"] == 9, "age_hours should be the int 9, got %r" % (record["age_hours"],)
+    assert normalise(TICKETS[2])["tier"] == "standard", "a ticket with no customer is standard tier"
+
+
+def test_sla_maths():
+    tickets = _tickets()
+    assert hours_left(tickets[0]) == -2 and hours_left(tickets[1]) == 42, "hours_left is off"
+    assert [t["id"] for t in breached(tickets)] == [4, 9, 3, 7, 1, 12], "breached order is off: %r" % ([t["id"] for t in breached(tickets)],)
+    assert gold_breaches(tickets) == [7, 1], "gold_breaches is off"
+
+
+def test_groups_always_have_three_keys():
+    tickets = _tickets()
+    groups = group_by_priority(tickets)
+    assert [t["id"] for t in groups["high"]] == [1, 5, 7] and len(groups["normal"]) == 4 and len(groups["low"]) == 3, "grouping is off"
+    assert group_by_priority(tickets[:1]) == {"high": [tickets[0]], "normal": [], "low": []}, "a priority with no tickets should map to []"
+
+
+def test_digest_for_a_single_ticket():
+    lines = digest_lines(_tickets()[:1], {1: "Ana"})
+    assert lines == ["1 open tickets, 1 past SLA", "HIGH (1)", "#1 [high] Cannot log in (Ana, 2h over)", "NORMAL (0)", "LOW (0)"], "digest is off: %r" % (lines,)
+
+
+def test_user_lookup_in_chunks():
+    names = names_by_id([1, 2, 3, 4, 5, 6])
+    assert names == USERS, "expected all six names, got %r" % (names,)
+    assert len([c for c in mockhttp.calls if "/users" in c.url]) == 2, "six ids should take two requests of at most five ids"
+
+
+def test_post_digest():
+    assert post_digest("ops", ["hello"]) == 1 and DIGESTS == [{"channel": "ops", "lines": ["hello"]}], "the message did not reach the channel"
+
+
+def test_send_digest_delivers_every_line_once():
+    lines = ["line %d" % n for n in range(1, 15)]
+    assert send_digest("ops", lines) == 3, "14 lines should take 3 messages"
+    assert [len(m["lines"]) for m in DIGESTS] == [6, 6, 2], "message sizes should be 6, 6, 2: %r" % ([len(m["lines"]) for m in DIGESTS],)
+    assert [line for m in DIGESTS for line in m["lines"]] == lines, "every line should arrive once, in order"
+
+
+def test_add_comment():
+    assert add_comment(3, "Looking into it") == 1 and COMMENTS == {3: ["Looking into it"]}, "the comment was not stored"
+
+
+def test_workload_and_busiest():
+    tickets = _tickets()
+    assert workload(tickets) == {1: 2, 2: 2, 3: 1, 5: 1, 6: 1, 4: 1} and busiest(tickets, USERS) == "Ana", "workload or busiest is off"
+    assert [t["id"] for t in unassigned(tickets)] == [3, 10] and assignee_ids(tickets) == [1, 2, 3, 4, 5, 6], "unassigned or assignee_ids is off"
+
+
+def test_run_digest():
+    report = run_digest("support-leads")
+    assert report == {"open": 10, "breached": [4, 9, 3, 7, 1, 12], "unassigned": [3, 10], "busiest": "Ana", "messages": 3, "nudged": 6}, "report is off: %r" % (report,)
+    assert sum(len(m["lines"]) for m in DIGESTS) == 14 and DIGESTS[0]["lines"][0] == "10 open tickets, 6 past SLA", "the digest should have 14 lines"
+    assert sorted(COMMENTS) == [1, 3, 4, 7, 9, 12] and COMMENTS[4] == ["Past SLA by 28 hours."], "late tickets should each get one comment"
+===REVIEW===
+purpose: A daily reporting job for a help desk: it reads all open tickets through a cursor-paginated API, converts them to typed records, works out which are past their SLA, looks up assignee names in chunks, posts a digest to a chat channel a few lines per message and comments on every late ticket.
+better: Make a re-run safe: remember which tickets were already nudged today, otherwise each run adds another comment.
+better: Route every call through one helper that adds the API key, sets a timeout and checks the status, so a request cannot go out without the header.
+better: Handle 429 and 5xx with a few retries and backoff, and decide what the job does when one comment fails (carry on and report it).
+better: Parse and validate each ticket once in normalise, including unknown priorities, which today would raise KeyError in hours_left.
+===BUG===
+type: pagination
+summary: the loop never starts because the first cursor is an empty string
+runtime: cursor starts as FIRST_PAGE, which is "". An empty string is falsy, so "while cursor:" is false on the first test, the body never runs and no request is made. fetch_open_tickets() returns [] and the digest reports 0 open tickets. No exception.
+explain: The loop has to run for the empty first-page cursor and stop only when the API sends null. That is a test against None, not a truthiness test: while cursor is not None.
+---find---
+    while cursor:
+---replace---
+    while cursor is not None:
+===BUG===
+type: types
+summary: age_hours is left as the string the API sends
+runtime: created_hours_ago arrives as text, for example "9", and is copied into age_hours unchanged. hours_left then computes 4 - "9" and raises TypeError: unsupported operand type(s) for -: 'int' and 'str'.
+explain: The docstring promises an int. Convert once, where the record is built: int(raw["created_hours_ago"]).
+---find---
+        "age_hours": raw["created_hours_ago"],
+---replace---
+        "age_hours": int(raw["created_hours_ago"]),
+===BUG===
+type: docstring_contract
+summary: leaves out priorities that have no tickets
+runtime: The dict only gets a key when a ticket with that priority turns up. For a list with only high tickets it returns {"high": [...]}, and digest_lines then evaluates groups["normal"] and raises KeyError: 'normal'. With all ten tickets every priority happens to occur, so the full run hides it.
+explain: The docstring promises all three keys every time. Start from a dict that already has an empty list for each priority.
+---find---
+    groups = {}
+---replace---
+    groups = {priority: [] for priority in PRIORITIES}
+===BUG===
+type: types
+summary: joins integer ids with str.join
+runtime: chunk is a list of ints such as [1, 2, 3, 4, 5]. ",".join(chunk) raises TypeError: sequence item 0: expected str instance, int found, before any request is sent.
+explain: str.join only accepts strings. Convert each id first: ",".join(str(user_id) for user_id in chunk).
+---find---
+        resp = requests.get(BASE + "/users", headers=api_headers(), params={"ids": ",".join(chunk)})
+---replace---
+        resp = requests.get(BASE + "/users", headers=api_headers(), params={"ids": ",".join(str(user_id) for user_id in chunk)})
+===BUG===
+type: api_calls
+summary: builds its own headers and leaves out the API key
+runtime: The request goes out with only a Content-Type header. The API answers 401 because X-Api-Key is missing, and raise_for_status() raises requests.HTTPError: 401 Client Error: Unauthorized. Nothing is posted to the channel.
+explain: Passing headers= replaces nothing by magic: the request carries exactly the headers given. Every other call uses api_headers(); this one has to as well (json= already sets the content type).
+---find---
+    resp = requests.post(BASE + "/digests", headers={"Content-Type": "application/json"}, json={"channel": channel, "lines": lines})
+---replace---
+    resp = requests.post(BASE + "/digests", headers=api_headers(), json={"channel": channel, "lines": lines})
+===BUG===
+type: batching
+summary: every message is built from the first slice of the lines
+runtime: The loop variable start is never used: each pass posts lines[:6]. With 14 lines the channel gets three messages that all hold lines 1 to 6, and lines 7 to 14 are never sent. The function still returns 3. No exception.
+explain: Each batch has to begin where the previous one ended: lines[start:start + MAX_LINES].
+---find---
+        post_digest(channel, lines[:MAX_LINES])
+---replace---
+        post_digest(channel, lines[start:start + MAX_LINES])
+===BUG===
+type: api_calls
+summary: sends the comment text as a query parameter instead of a JSON body
+runtime: The request is POST /tickets/3/comments?body=Looking+into+it with an empty body. The API reads the JSON body, finds none, answers 422, and raise_for_status() raises requests.HTTPError: 422 Client Error. No comment is stored.
+explain: params= puts values in the URL's query string. Data for a POST belongs in the body: json={"body": text}.
+---find---
+    resp = requests.post("%s/tickets/%d/comments" % (BASE, ticket_id), headers=api_headers(), params={"body": text})
+---replace---
+    resp = requests.post("%s/tickets/%d/comments" % (BASE, ticket_id), headers=api_headers(), json={"body": text})
+===END===

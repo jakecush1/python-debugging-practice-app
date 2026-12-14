@@ -1,0 +1,438 @@
+===META===
+topic: error_handling
+level: long
+try: fetch_price("C3")
+===TITLE===
+Supplier price and stock sync
+===TASK===
+nightly_sync() should fetch prices and apply stock updates, retrying timeouts, reporting every failure and never leaving a session open.
+===SETUP===
+PRICES = {"A1": "12.50", "B2": "7.25", "C3": "n/a", "D4": "40.00", "E5": "3.10"}
+FLAKY = {"B2": 2, "E5": 9}
+STOCK = {"A1": 10, "B2": 0, "C3": 5, "D4": 2, "E5": 7}
+LOCKED = {"D4"}
+ATTEMPTS = {}
+SESSIONS = {"opened": 0, "open": 0}
+LOG = []
+_START = dict(STOCK)
+
+
+def reset():
+    ATTEMPTS.clear()
+    LOG.clear()
+    SESSIONS["opened"] = 0
+    SESSIONS["open"] = 0
+    STOCK.clear()
+    STOCK.update(_START)
+
+
+def fetch_price(sku):
+    ATTEMPTS[sku] = ATTEMPTS.get(sku, 0) + 1
+    if sum(ATTEMPTS.values()) > 200:
+        raise RuntimeError("fetch_price called too many times (infinite loop?)")
+    if sku not in PRICES:
+        raise LookupError("the supplier does not list %s" % sku)
+    if ATTEMPTS[sku] <= FLAKY.get(sku, 0):
+        raise TimeoutError("the supplier timed out on %s" % sku)
+    return PRICES[sku]
+
+
+def update_stock(sku, quantity):
+    if sku not in STOCK:
+        raise LookupError("no such sku: %s" % sku)
+    if not isinstance(quantity, int) or isinstance(quantity, bool) or quantity < 0:
+        raise ValueError("the quantity for %s must be a non-negative int, got %r" % (sku, quantity))
+    if sku in LOCKED:
+        raise PermissionError("%s is locked for stocktake" % sku)
+    STOCK[sku] = quantity
+    return True
+
+
+def open_session():
+    SESSIONS["opened"] += 1
+    SESSIONS["open"] += 1
+    return {"id": SESSIONS["opened"], "open": True}
+
+
+def close_session(session):
+    if session.get("open"):
+        session["open"] = False
+        SESSIONS["open"] -= 1
+
+
+def log_error(message):
+    LOG.append(message)
+===CODE===
+"""Sync prices and stock levels with the supplier.
+
+The supplier API is unreliable: calls time out, some skus are unknown and
+some prices are not numbers. This module decides which failures to retry,
+which to report and which to pass on to the caller.
+"""
+
+MAX_ATTEMPTS = 3
+
+
+def parse_price(text):
+    """Convert the supplier's price text to a float.
+
+    Raises ValueError when the text is not a number, for example "n/a",
+    so that a bad price is never mistaken for a real one.
+    """
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+
+def safe_quantity(text):
+    """Convert a quantity cell to an int.
+
+    Returns 0 when the cell is empty (None) or does not hold a whole
+    number. Never raises.
+    """
+    try:
+        return int(text)
+    except ValueError:
+        return 0
+
+
+def fetch_with_retry(sku, attempts=MAX_ATTEMPTS):
+    """Return the supplier's price text for sku.
+
+    A TimeoutError is retried, up to attempts calls in total. If the last
+    call times out too, the TimeoutError is raised. A LookupError (a sku
+    the supplier does not list) is not retried.
+    """
+    for attempt in range(attempts):
+        try:
+            return fetch_price(sku)
+        except TimeoutError:
+            if attempt == attempts - 1:
+                raise
+    raise TimeoutError("no attempts were made for %s" % sku)
+
+
+def price_table(skus):
+    """Return {sku: price} for the given skus.
+
+    A sku the supplier does not list (LookupError) is left out. Every
+    other failure, such as a timeout or a price that is not a number,
+    propagates to the caller.
+    """
+    table = {}
+    for sku in skus:
+        try:
+            table[sku] = parse_price(fetch_with_retry(sku))
+        except Exception:
+            continue
+    return table
+
+
+def with_session(work):
+    """Run work(session) inside a supplier session and return its result.
+
+    The session is always closed afterwards, also when work raises.
+    """
+    session = open_session()
+    result = work(session)
+    close_session(session)
+    return result
+
+
+def parse_update_line(line):
+    """Turn "A1=5" into ("A1", 5).
+
+    A missing or unreadable quantity counts as 0: "B2=" gives ("B2", 0).
+    """
+    sku, _, quantity = line.partition("=")
+    return sku.strip(), safe_quantity(quantity.strip() or None)
+
+
+def load_updates(lines):
+    """Parse every non-blank line into a (sku, quantity) pair."""
+    return [parse_update_line(line) for line in lines if line.strip()]
+
+
+def apply_updates(updates):
+    """Apply (sku, quantity) pairs with update_stock.
+
+    Returns (applied, failed), two lists of skus. An update that raises
+    ValueError or PermissionError goes into failed, and the remaining
+    updates still run.
+    """
+    applied = []
+    failed = []
+    try:
+        for sku, quantity in updates:
+            update_stock(sku, quantity)
+            applied.append(sku)
+    except (ValueError, PermissionError):
+        failed.append(sku)
+    return applied, failed
+
+
+def sync_prices(skus):
+    """Fetch and parse the price of every sku, one by one.
+
+    Returns {"prices": {sku: price}, "errors": [message, ...]}. Nothing
+    is raised: each sku that fails, for whatever reason, adds one message
+    to errors (and to the log) and the loop carries on.
+    """
+    prices = {}
+    errors = []
+    for sku in skus:
+        try:
+            prices[sku] = parse_price(fetch_with_retry(sku))
+        except TimeoutError:
+            pass
+        except (LookupError, ValueError) as error:
+            message = "%s: %s" % (sku, error)
+            errors.append(message)
+            log_error(message)
+    return {"prices": prices, "errors": errors}
+
+
+def retry_counts(skus):
+    """Return {sku: calls made to fetch_price so far} for the given skus.
+
+    A sku that was never fetched counts as 0.
+    """
+    return {sku: ATTEMPTS.get(sku, 0) for sku in skus}
+
+
+def failed_skus(errors):
+    """Return the skus named at the start of the error messages, in order."""
+    return [message.split(":")[0] for message in errors]
+
+
+def stock_value(prices, stock):
+    """Return the total value of the stock: price times quantity per sku.
+
+    Skus without a known price are skipped.
+    """
+    return round(sum(prices[sku] * quantity for sku, quantity in stock.items() if sku in prices), 2)
+
+
+def restock_list(stock, minimum):
+    """Return the skus whose quantity is below minimum, sorted."""
+    return sorted(sku for sku, quantity in stock.items() if quantity < minimum)
+
+
+def changed_prices(old, new):
+    """Return {sku: (old_price, new_price)} for skus whose price differs.
+
+    A sku that is only in one of the two tables is ignored.
+    """
+    changes = {}
+    for sku, price in new.items():
+        if sku in old and old[sku] != price:
+            changes[sku] = (old[sku], price)
+    return changes
+
+
+def price_lines(prices):
+    """Return one line per sku, in sku order: "A1  12.50"."""
+    return ["%s  %.2f" % (sku, prices[sku]) for sku in sorted(prices)]
+
+
+def nightly_sync(skus, lines):
+    """Run the whole job inside one session and return a report dict."""
+    def work(session):
+        result = sync_prices(skus)
+        applied, failed = apply_updates(load_updates(lines))
+        return {
+            "session": session["id"],
+            "prices": result["prices"],
+            "errors": result["errors"],
+            "applied": applied,
+            "failed": failed,
+        }
+    return with_session(work)
+
+
+def summary_line(report):
+    """Return a one-line summary of a nightly_sync report."""
+    return "%d prices, %d errors, %d applied, %d failed" % (
+        len(report["prices"]), len(report["errors"]), len(report["applied"]), len(report["failed"]))
+
+
+if __name__ == "__main__":
+    print("quantities:", [safe_quantity(text) for text in ("4", "x", "")])
+    print("updates:", apply_updates([("A1", 4), ("B2", -1), ("D4", 9), ("C3", 6)]))
+    result = sync_prices(["A1", "B2", "C3", "E5", "Z9"])
+    print("prices:", result["prices"])
+    print("errors:", result["errors"])
+    print("table:", price_table(["A1", "Z9", "D4"]))
+    print("stock value:", stock_value(result["prices"], STOCK), "| restock:", restock_list(STOCK, 5))
+    report = nightly_sync(["A1", "D4"], ["A1=7", "B2=", "D4=1"])
+    print(summary_line(report), "| open sessions:", SESSIONS["open"])
+===HELPERS===
+fetch_price(sku) -> str
+    The supplier's price as text, for example "12.50". Raises TimeoutError when the supplier times out and
+    LookupError for a sku the supplier does not list. One price is the text "n/a".
+update_stock(sku, quantity) -> True
+    Sets our stock level. Raises ValueError for a quantity that is not a non-negative int, PermissionError for a
+    locked sku and LookupError for an unknown one.
+open_session() / close_session(session)
+    A supplier session is a dict {"id": n, "open": True}. SESSIONS["open"] counts the sessions not closed yet.
+log_error(message)
+    Appends to LOG.
+PRICES, FLAKY, STOCK, LOCKED
+    The supplier's price texts; how many times each flaky sku times out before it answers ({"B2": 2, "E5": 9});
+    our stock levels; and the locked skus ({"D4"}).
+ATTEMPTS, LOG, SESSIONS
+    Calls to fetch_price per sku, the logged messages, and {"opened": n, "open": n}.
+===TESTS===
+def test_parse_price_rejects_bad_text():
+    assert parse_price("12.50") == 12.5, "12.50 should parse to 12.5"
+    try:
+        parse_price("n/a")
+    except ValueError:
+        return
+    assert False, 'parse_price("n/a") should raise ValueError'
+
+
+def test_safe_quantity_never_raises():
+    assert safe_quantity("12") == 12 and safe_quantity("x") == 0, "plain cases are off"
+    assert safe_quantity(None) == 0, "an empty cell (None) should give 0"
+
+
+def test_fetch_with_retry():
+    assert fetch_with_retry("B2") == "7.25" and ATTEMPTS["B2"] == 3, "B2 answers on its third attempt"
+    for sku, error, tries in (("E5", TimeoutError, 3), ("Z9", LookupError, 1)):
+        try:
+            fetch_with_retry(sku)
+        except error:
+            assert ATTEMPTS[sku] == tries, "%s should be tried %d time(s), was tried %d" % (sku, tries, ATTEMPTS[sku])
+            continue
+        assert False, "%s should raise %s" % (sku, error.__name__)
+
+
+def test_price_table_skips_only_unknown_skus():
+    assert price_table(["A1", "Z9", "D4"]) == {"A1": 12.5, "D4": 40.0}, "an unlisted sku should simply be left out"
+    for skus, error in ((["A1", "C3"], ValueError), (["E5"], TimeoutError)):
+        try:
+            price_table(skus)
+        except error:
+            continue
+        assert False, "price_table(%r) should let the %s through" % (skus, error.__name__)
+
+
+def test_session_is_closed_even_when_work_raises():
+    def boom(session):
+        raise RuntimeError("work failed")
+    try:
+        with_session(boom)
+    except RuntimeError:
+        pass
+    assert SESSIONS["open"] == 0, "the session was left open after work raised"
+    assert with_session(lambda session: session["id"]) == 2 and SESSIONS["open"] == 0, "a normal run should return work's result and close the session"
+
+
+def test_apply_updates_carries_on_after_a_failure():
+    got = apply_updates([("A1", 4), ("B2", -1), ("D4", 9), ("C3", 6)])
+    assert got == (["A1", "C3"], ["B2", "D4"]), "expected A1 and C3 applied, B2 and D4 failed, got %r" % (got,)
+    assert STOCK["C3"] == 6, "the update after the failures was not applied"
+
+
+def test_sync_prices_reports_every_failure():
+    result = sync_prices(["A1", "B2", "C3", "E5", "Z9"])
+    assert result["prices"] == {"A1": 12.5, "B2": 7.25}, "prices are off: %r" % (result["prices"],)
+    assert failed_skus(result["errors"]) == ["C3", "E5", "Z9"] and LOG == result["errors"], "every failing sku needs one message, got %r" % (result["errors"],)
+
+
+def test_nightly_sync():
+    report = nightly_sync(["A1", "Z9"], ["A1=7", "B2=", "D4=1"])
+    assert report["prices"] == {"A1": 12.5} and report["applied"] == ["A1", "B2"] and report["failed"] == ["D4"], "the report is off: %r" % (report,)
+    assert SESSIONS["open"] == 0 and summary_line(report) == "1 prices, 1 errors, 2 applied, 1 failed", "session or summary is off"
+
+
+def test_small_helpers():
+    assert load_updates(["A1=7", "", "C3 = 9"]) == [("A1", 7), ("C3", 9)], "load_updates is off"
+    assert stock_value({"A1": 2.0, "B2": 1.5}, {"A1": 3, "B2": 2, "C3": 9}) == 9.0 and restock_list({"A1": 1, "B2": 9}, 5) == ["A1"], "stock_value or restock_list is off"
+    assert changed_prices({"A1": 1.0, "B2": 2.0}, {"A1": 1.5, "B2": 2.0, "C3": 3.0}) == {"A1": (1.0, 1.5)}, "changed_prices is off"
+    assert price_lines({"B2": 7.25, "A1": 12.5}) == ["A1  12.50", "B2  7.25"] and retry_counts(["A1"]) == {"A1": 0}, "price_lines or retry_counts is off"
+===REVIEW===
+purpose: A supplier sync job: it fetches prices with retries, applies stock updates and returns a report of what worked and what failed, inside one supplier session.
+better: Make with_session a context manager (a with block) so closing cannot be forgotten.
+better: Define the job's own exception types and catch only those, each at the level that can do something about it.
+better: Return structured errors (sku, kind, message) instead of formatted strings, and log every failure once.
+===BUG===
+type: error_handling
+summary: returns 0.0 for a price that is not a number
+runtime: float("n/a") raises ValueError, the except swallows it and the function returns 0.0. sync_prices then records C3 at a price of 0.0 and reports no error for it. A bad price has become a real-looking one.
+explain: The docstring promises a ValueError for bad text. A default returned from the except block hides the failure from every caller; the error has to be raised.
+---find---
+    except ValueError:
+        return 0.0
+---replace---
+    except ValueError:
+        raise ValueError("not a price: %r" % (text,)) from None
+===BUG===
+type: error_handling
+summary: catches ValueError but int(None) raises TypeError
+runtime: "B2=" parses to an empty quantity, which is passed on as None. int(None) raises TypeError, not ValueError, so the except clause does not match and the TypeError escapes from a function documented as never raising.
+explain: int() raises ValueError for bad text and TypeError for None. The handler has to name both.
+---find---
+    except ValueError:
+        return 0
+---replace---
+    except (ValueError, TypeError):
+        return 0
+===BUG===
+type: error_handling
+summary: except Exception hides timeouts and bad prices
+runtime: price_table(["A1", "C3"]) should let the ValueError for C3's "n/a" through, and price_table(["E5"]) the TimeoutError. except Exception swallows both and the skus are silently left out, exactly like an unlisted sku.
+explain: The docstring names one failure to skip, LookupError. Catching Exception treats every failure as that one.
+---find---
+        except Exception:
+---replace---
+        except LookupError:
+===BUG===
+type: error_handling
+summary: session is not closed when work raises
+runtime: If work(session) raises, the function is left at that line and close_session never runs. SESSIONS["open"] stays at 1 after a failed job, and one more session leaks on every failure.
+explain: Cleanup that must always happen belongs in a finally block, which runs on the normal path and on the exception path.
+---find---
+    session = open_session()
+    result = work(session)
+    close_session(session)
+    return result
+---replace---
+    session = open_session()
+    try:
+        return work(session)
+    finally:
+        close_session(session)
+===BUG===
+type: error_handling
+summary: the try wraps the whole loop, so one failure ends it
+runtime: The second update, ("B2", -1), raises ValueError. The except is outside the for loop, so the loop is over: B2 goes into failed and the updates for D4 and C3 are never attempted. The result is (["A1"], ["B2"]) instead of (["A1", "C3"], ["B2", "D4"]).
+explain: To carry on after a failure, the try has to sit inside the loop, around a single update.
+---find---
+    try:
+        for sku, quantity in updates:
+            update_stock(sku, quantity)
+            applied.append(sku)
+    except (ValueError, PermissionError):
+        failed.append(sku)
+---replace---
+    for sku, quantity in updates:
+        try:
+            update_stock(sku, quantity)
+            applied.append(sku)
+        except (ValueError, PermissionError):
+            failed.append(sku)
+===BUG===
+type: error_handling
+summary: a timeout is swallowed without being reported
+runtime: E5 times out on all three attempts and fetch_with_retry raises TimeoutError. The except TimeoutError: pass clause drops it: E5 is missing from prices and from errors, and nothing is logged. The report looks as if E5 had never been asked for.
+explain: The docstring says every failing sku adds a message. The timeout needs the same handling as the other two error types.
+---find---
+        except TimeoutError:
+            pass
+        except (LookupError, ValueError) as error:
+---replace---
+        except (TimeoutError, LookupError, ValueError) as error:
+===END===

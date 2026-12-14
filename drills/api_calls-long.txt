@@ -1,0 +1,442 @@
+===META===
+topic: api_calls
+level: long
+try: requests.get(BASE + "/contacts", headers=auth_headers(TOKEN), params={"per_page": 2}).json()
+===TITLE===
+CRM contacts client
+===TASK===
+The client should list, count, find, create, rename, tag, annotate and delete contacts through the CRM's REST API.
+===SETUP===
+import mockhttp
+
+TOKEN = "crm-t0ken"
+BASE = "https://crm.example.test/v1"
+CONTACTS = {}
+NOTES = {}
+_next = {"id": 1, "note": 1}
+_SEED = [("Ada Byron", "ada@example.test", ["vip"]), ("Bo Chen", "bo@example.test", []),
+         ("Cy Diaz", "cy@example.test", ["vip", "beta"]), ("Di Evans", "di@example.test", ["beta"]),
+         ("Ed Fox", "ed@example.test", []), ("Flo Grey", "flo@example.test", ["vip"]), ("Gus Hale", "gus@example.test", [])]
+
+
+def _add(name, email, tags):
+    contact = {"id": _next["id"], "name": name, "email": email, "tags": list(tags)}
+    CONTACTS[contact["id"]] = contact
+    _next["id"] += 1
+    return contact
+
+
+def reset():
+    CONTACTS.clear()
+    NOTES.clear()
+    _next["id"] = 1
+    _next["note"] = 1
+    for name, email, tags in _SEED:
+        _add(name, email, tags)
+
+
+def _server(request):
+    if request.headers.get("Authorization") != "Bearer " + TOKEN:
+        return 401, {"error": "missing or malformed bearer token"}
+    parts = [p for p in request.path.split("/") if p]
+    if parts[:2] != ["v1", "contacts"]:
+        return 404, {"error": "no such route: %s" % request.path}
+    rest, method = parts[2:], request.method
+    if not rest:
+        if method == "GET":
+            q = request.query
+            try:
+                page, per_page = int(q.get("page", 1)), int(q.get("per_page", 3))
+            except ValueError:
+                return 400, {"error": "page and per_page must be numbers"}
+            if page < 1 or not 1 <= per_page <= 5:
+                return 400, {"error": "page must be 1 or more and per_page between 1 and 5"}
+            rows = [c for c in CONTACTS.values()
+                    if ("tag" not in q or q["tag"] in c["tags"]) and ("email" not in q or q["email"] == c["email"])]
+            pages = max(1, -(-len(rows) // per_page))
+            start = (page - 1) * per_page
+            return {"contacts": [dict(c) for c in rows[start:start + per_page]], "page": page, "pages": pages, "total": len(rows)}
+        if method == "POST":
+            body = request.json
+            if not isinstance(body, dict) or not body.get("name") or not body.get("email"):
+                return 422, {"error": "name and email are required in a JSON body"}
+            if any(c["email"] == body["email"] for c in CONTACTS.values()):
+                return 409, {"error": "a contact with that email exists"}
+            return 201, dict(_add(body["name"], body["email"], body.get("tags") or []))
+        return 405, {"error": "method not allowed"}
+    if not rest[0].isdigit() or int(rest[0]) not in CONTACTS:
+        return 404, {"error": "no such contact"}
+    contact = CONTACTS[int(rest[0])]
+    if len(rest) == 1:
+        if method == "GET":
+            return dict(contact)
+        if method == "PATCH":
+            body = request.json
+            if not isinstance(body, dict):
+                return 422, {"error": "expected a JSON body"}
+            contact.update({k: v for k, v in body.items() if k in ("name", "email", "tags")})
+            return dict(contact)
+        if method == "DELETE":
+            del CONTACTS[contact["id"]]
+            return 204
+        return 405, {"error": "method not allowed"}
+    if rest[1:] == ["notes"] and method == "POST":
+        body = request.json
+        if not isinstance(body, dict) or not body.get("text"):
+            return 422, {"error": "text is required in a JSON body"}
+        note_id = _next["note"]
+        _next["note"] += 1
+        NOTES.setdefault(contact["id"], []).append({"note_id": note_id, "text": body["text"]})
+        return 201, {"note_id": note_id}
+    return 404, {"error": "no such route: %s" % request.path}
+
+
+mockhttp.serve(_server)
+reset()
+===CODE===
+"""Client for the CRM contacts API.
+
+Every request needs an "Authorization: Bearer <token>" header. Request
+bodies are JSON. The list endpoint is paginated with the page and per_page
+query parameters.
+"""
+import requests
+
+PER_PAGE = 3
+
+
+def auth_headers(token):
+    """Return the headers every request needs."""
+    return {"Authorization": "Bearer " + token, "Accept": "application/json"}
+
+
+def contact_url(contact_id):
+    """Return the URL of one contact: BASE/contacts/<id>."""
+    return "%s/contacts/%d" % (BASE, contact_id)
+
+
+def list_contacts(token, tag=None):
+    """Return every contact, following the pages.
+
+    With tag, only the contacts carrying that tag. GET /contacts answers
+    {"contacts": [...], "page": N, "pages": P, "total": T}; pages start at 1.
+    """
+    contacts = []
+    page = 1
+    while True:
+        params = {"page": page, "per_page": PER_PAGE}
+        if tag is not None:
+            params["tag"] = tag
+        resp = requests.get(BASE + "/contacts", headers=auth_headers(token), params=params)
+        resp.raise_for_status()
+        body = resp.json()
+        contacts.extend(body["contacts"])
+        if page >= body["pages"]:
+            break
+        page += 1
+    return contacts
+
+
+def count_contacts(token):
+    """Return how many contacts exist.
+
+    Reads the "total" field of a one-row page, so nothing else has to be
+    downloaded.
+    """
+    resp = requests.get(BASE + "/contacts", params={"token": token, "per_page": 1})
+    resp.raise_for_status()
+    return resp.json()["total"]
+
+
+def find_by_email(token, email):
+    """Return the contact with that email, or None if there is none.
+
+    GET /contacts?email=<address> answers the usual list envelope.
+    """
+    resp = requests.get(BASE + "/contacts", headers=auth_headers(token), params={"email": email})
+    resp.raise_for_status()
+    matches = resp.json()["data"]
+    return matches[0] if matches else None
+
+
+def get_contact(token, contact_id):
+    """Return the contact as a dict, or None when it does not exist (404).
+
+    Any other error status raises requests.HTTPError.
+    """
+    resp = requests.get(contact_url(contact_id), headers=auth_headers(token))
+    resp.raise_for_status()
+    if resp.status_code == 404:
+        return None
+    return resp.json()
+
+
+def exists(token, contact_id):
+    """True when a contact with that id exists."""
+    return get_contact(token, contact_id) is not None
+
+
+def create_contact(token, name, email, tags=None):
+    """Create a contact and return its id.
+
+    POST /contacts takes a JSON body {"name", "email", "tags"} and answers
+    201 with the new contact. On any failure, such as 409 for a duplicate
+    email, raises RuntimeError carrying the API's error message.
+    """
+    payload = {"name": name, "email": email, "tags": tags or []}
+    resp = requests.post(BASE + "/contacts", headers=auth_headers(token), json=payload)
+    if resp.status_code != 200:
+        raise RuntimeError("create failed: %s" % resp.json().get("error"))
+    return resp.json()["id"]
+
+
+def bulk_create(token, rows):
+    """Create several contacts. rows is a list of (name, email) pairs.
+
+    Returns (created_ids, failed_emails). A row the API rejects, such as a
+    duplicate email, goes into failed_emails and the rest still run.
+    """
+    created = []
+    failed = []
+    for name, email in rows:
+        try:
+            created.append(create_contact(token, name, email))
+        except RuntimeError:
+            failed.append(email)
+    return created, failed
+
+
+def rename_contact(token, contact_id, new_name):
+    """Change a contact's name and return the updated contact.
+
+    PATCH /contacts/<id> takes a JSON body with just the fields to change.
+    """
+    resp = requests.post(contact_url(contact_id), headers=auth_headers(token), json={"name": new_name})
+    resp.raise_for_status()
+    return resp.json()
+
+
+def add_tag(token, contact_id, tag):
+    """Add a tag to a contact, unless it is there already, and return its tags."""
+    contact = get_contact(token, contact_id)
+    tags = contact["tags"]
+    if tag not in tags:
+        tags = tags + [tag]
+    resp = requests.patch(contact_url(contact_id), headers=auth_headers(token), json={"tags": tags})
+    resp.raise_for_status()
+    return resp.json()["tags"]
+
+
+def delete_contact(token, contact_id):
+    """Delete a contact.
+
+    Returns True if it was deleted and False if it did not exist (404).
+    DELETE /contacts/<id> answers 204 with an empty body on success.
+    """
+    resp = requests.delete(contact_url(contact_id), headers=auth_headers(token))
+    if resp.status_code == 404:
+        return False
+    resp.raise_for_status()
+    return resp.json()["deleted"]
+
+
+def add_note(token, contact_id, text):
+    """Attach a note to a contact and return the note's id.
+
+    POST /contacts/<id>/notes takes {"text": ...} and answers 201.
+    """
+    resp = requests.post(contact_url(contact_id) + "/notes", headers=auth_headers(token), json={"text": text})
+    resp.raise_for_status()
+    return resp.json()["note_id"]
+
+
+def add_notes(token, contact_id, texts):
+    """Attach several notes to one contact and return their ids, in order."""
+    return [add_note(token, contact_id, text) for text in texts]
+
+
+def upsert_contact(token, name, email):
+    """Create the contact, or rename it if the email is already known.
+
+    Returns the contact's id either way.
+    """
+    existing = find_by_email(token, email)
+    if existing is None:
+        return create_contact(token, name, email)
+    rename_contact(token, existing["id"], name)
+    return existing["id"]
+
+
+def vip_names(token):
+    """Return the names of the contacts tagged "vip", sorted."""
+    return sorted(contact["name"] for contact in list_contacts(token, tag="vip"))
+
+
+def emails_for_tag(token, tag):
+    """Return the email addresses of the contacts carrying that tag, sorted."""
+    return sorted(contact["email"] for contact in list_contacts(token, tag=tag))
+
+
+def contact_line(contact):
+    """Return one line such as "#3 Cy Diaz <cy@example.test> [vip, beta]"."""
+    tags = ", ".join(contact["tags"])
+    return "#%d %s <%s> [%s]" % (contact["id"], contact["name"], contact["email"], tags)
+
+
+def directory(token):
+    """Return one line per contact, in id order."""
+    return [contact_line(contact) for contact in list_contacts(token)]
+
+
+if __name__ == "__main__":
+    print("vips:", vip_names(TOKEN))
+    print("\n".join(directory(TOKEN)[:3]))
+    print("contact 2:", get_contact(TOKEN, 2)["name"], "| contact 99:", get_contact(TOKEN, 99))
+    print("total:", count_contacts(TOKEN))
+    new_id = create_contact(TOKEN, "Hal Ito", "hal@example.test", ["beta"])
+    print("created:", new_id, "| note:", add_note(TOKEN, new_id, "met at the conference"))
+    print("renamed:", rename_contact(TOKEN, 2, "Bo Chen-Li")["name"])
+    print("upsert:", upsert_contact(TOKEN, "Ada B. Byron", "ada@example.test"))
+    print("deleted 5:", delete_contact(TOKEN, 5), "| again:", delete_contact(TOKEN, 5))
+    print("contacts now:", count_contacts(TOKEN))
+===HELPERS===
+requests (the real library)
+    Calls go to this drill's fake CRM. Nothing leaves the page.
+BASE, TOKEN
+    "https://crm.example.test/v1" and a valid token. Every request needs "Authorization: Bearer <TOKEN>" (else 401).
+GET /contacts              -> 200 {"contacts": [...], "page": N, "pages": P, "total": T}
+                              query parameters: page (from 1), per_page (1 to 5, default 3), tag, email
+POST /contacts             -> 201 with the new contact; JSON body {"name", "email", "tags"}; 422 if incomplete, 409 if the email exists
+GET /contacts/<id>         -> 200 with the contact, or 404
+PATCH /contacts/<id>       -> 200 with the updated contact; JSON body with "name", "email" or "tags"
+DELETE /contacts/<id>      -> 204 with an empty body, or 404
+POST /contacts/<id>/notes  -> 201 {"note_id": n}; JSON body {"text": ...}
+    Any other method on a route answers 405.
+CONTACTS, NOTES
+    The server's data: {id: contact} with seven contacts to start with, and {contact_id: [notes]}.
+mockhttp.calls
+    The requests the fake server has received. After a call, look at mockhttp.calls[-1].method, .url, .headers, .json.
+===TESTS===
+def test_list_follows_the_pages():
+    assert [c["id"] for c in list_contacts(TOKEN)] == [1, 2, 3, 4, 5, 6, 7], "list_contacts should return all seven contacts"
+    assert vip_names(TOKEN) == ["Ada Byron", "Cy Diaz", "Flo Grey"], "the vip filter is off"
+
+
+def test_get_contact_missing_is_none():
+    assert get_contact(TOKEN, 2)["name"] == "Bo Chen", "contact 2 is Bo Chen"
+    assert get_contact(TOKEN, 99) is None, "a contact that does not exist should give None"
+    assert exists(TOKEN, 1) and not exists(TOKEN, 99), "exists() is off"
+
+
+def test_count_contacts():
+    assert count_contacts(TOKEN) == 7, "there are seven contacts"
+
+
+def test_find_by_email():
+    assert find_by_email(TOKEN, "cy@example.test")["id"] == 3, "cy@example.test is contact 3"
+    assert find_by_email(TOKEN, "nobody@example.test") is None, "an unknown email should give None"
+
+
+def test_create_contact():
+    new_id = create_contact(TOKEN, "Hal Ito", "hal@example.test", ["beta"])
+    assert new_id == 8 and CONTACTS[8]["tags"] == ["beta"], "the new contact should get id 8 and its tags"
+
+
+def test_create_duplicate_raises_runtime_error():
+    try:
+        create_contact(TOKEN, "Ada Again", "ada@example.test")
+    except RuntimeError as error:
+        assert "exists" in str(error), "the API's message should be in the error: %s" % error
+        return
+    assert False, "a duplicate email should raise RuntimeError"
+
+
+def test_bulk_create():
+    got = bulk_create(TOKEN, [("Hal Ito", "hal@example.test"), ("Dup", "ada@example.test"), ("Ivy Jones", "ivy@example.test")])
+    assert got == ([8, 9], ["ada@example.test"]), "expected two created and one failed, got %r" % (got,)
+
+
+def test_rename_contact():
+    assert rename_contact(TOKEN, 2, "Bo Chen-Li")["name"] == "Bo Chen-Li" and CONTACTS[2]["name"] == "Bo Chen-Li", "the rename did not reach the server"
+
+
+def test_delete_contact():
+    assert delete_contact(TOKEN, 5) is True and 5 not in CONTACTS, "deleting contact 5 should return True and remove it"
+    assert delete_contact(TOKEN, 5) is False, "deleting it again should return False"
+
+
+def test_tags_and_notes():
+    assert add_tag(TOKEN, 2, "vip") == ["vip"] and add_tag(TOKEN, 1, "vip") == ["vip"], "add_tag is off"
+    assert add_note(TOKEN, 3, "call back") == 1 and NOTES[3][0]["text"] == "call back", "add_note is off"
+    assert add_notes(TOKEN, 3, ["a", "b"]) == [2, 3] and emails_for_tag(TOKEN, "beta") == ["cy@example.test", "di@example.test"], "add_notes or emails_for_tag is off"
+
+
+def test_upsert():
+    assert upsert_contact(TOKEN, "Ada B. Byron", "ada@example.test") == 1 and CONTACTS[1]["name"] == "Ada B. Byron", "upsert should rename the existing contact"
+    assert upsert_contact(TOKEN, "Ivy Jones", "ivy@example.test") == 8, "upsert should create a contact for a new email"
+===REVIEW===
+purpose: A client for a CRM's REST API: list, count, find, create, rename, tag, annotate and delete contacts, with the bearer token on every request.
+better: Create one requests.Session with the auth header and a timeout, and route every call through a single request helper that checks the status.
+better: Raise a specific exception type (for example ApiError with the status and message) instead of mixing None, False and RuntimeError.
+better: Retry 429 and 5xx responses with backoff, and never retry other 4xx responses.
+===BUG===
+type: api_calls
+summary: token sent as a query parameter, no Authorization header
+runtime: The request goes out as GET /contacts?token=crm-t0ken&per_page=1 with no Authorization header. The API only accepts the Bearer header, answers 401, and raise_for_status() raises requests.HTTPError: 401 Client Error: Unauthorized.
+explain: Credentials belong in the header the API documents. Every other function passes headers=auth_headers(token); this one puts the token in params instead.
+---find---
+    resp = requests.get(BASE + "/contacts", params={"token": token, "per_page": 1})
+---replace---
+    resp = requests.get(BASE + "/contacts", headers=auth_headers(token), params={"per_page": 1})
+===BUG===
+type: dicts_json
+summary: reads a key the response does not have
+runtime: The list envelope is {"contacts": [...], "page": ..., "pages": ..., "total": ...}. resp.json()["data"] raises KeyError: 'data', for a known email and an unknown one alike.
+explain: The rows are under "contacts", the same key list_contacts reads.
+---find---
+    matches = resp.json()["data"]
+---replace---
+    matches = resp.json()["contacts"]
+===BUG===
+type: api_calls
+summary: raises for status before checking for 404
+runtime: For contact 99 the API answers 404. raise_for_status() runs first and raises requests.HTTPError: 404 Client Error: Not Found, so the line that would return None is never reached.
+explain: A status the function wants to handle itself has to be tested before raise_for_status(), which raises for every 4xx and 5xx.
+---find---
+    resp.raise_for_status()
+    if resp.status_code == 404:
+        return None
+    return resp.json()
+---replace---
+    if resp.status_code == 404:
+        return None
+    resp.raise_for_status()
+    return resp.json()
+===BUG===
+type: api_calls
+summary: treats 201 Created as a failure
+runtime: The API creates the contact and answers 201. The check only accepts 200, so the function raises RuntimeError: create failed: None although the contact now exists on the server. Calling it again then fails with a real 409.
+explain: A successful POST that creates something answers 201, as the docstring says. The success check has to accept 201.
+---find---
+    if resp.status_code != 200:
+---replace---
+    if resp.status_code != 201:
+===BUG===
+type: api_calls
+summary: uses POST where the API wants PATCH
+runtime: POST /contacts/2 is not a route the API offers: it answers 405 Method Not Allowed and raise_for_status() raises requests.HTTPError: 405 Client Error. The name on the server is unchanged.
+explain: Changing part of an existing resource is PATCH on its URL. POST is for creating under the collection URL.
+---find---
+    resp = requests.post(contact_url(contact_id), headers=auth_headers(token), json={"name": new_name})
+---replace---
+    resp = requests.patch(contact_url(contact_id), headers=auth_headers(token), json={"name": new_name})
+===BUG===
+type: api_calls
+summary: calls .json() on an empty 204 response
+runtime: The delete succeeds and the API answers 204 with no body. resp.json() then raises requests.exceptions.JSONDecodeError: Expecting value, although the contact is already gone from the server.
+explain: 204 means success with nothing to read. After raise_for_status() has passed, the delete worked, so the function can return True without parsing a body.
+---find---
+    return resp.json()["deleted"]
+---replace---
+    return True
+===END===

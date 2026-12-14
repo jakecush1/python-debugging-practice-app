@@ -1,0 +1,398 @@
+===META===
+topic: numbers_money
+level: long
+try: parse_amount("12.5"), format_amount(1205)
+===TITLE===
+Checkout totals
+===TASK===
+totals(cart, code, method) and receipt() should give the right subtotal, discount, tax, shipping and total in whole cents: 68.52 for the sample cart, and 71.67 with the SAVE10 coupon and express shipping.
+===SETUP===
+CARRIER_RATES = {"standard": 4.99, "express": 14.5, "pickup": 0.0}
+CART = [
+    {"sku": "MUG", "price": "12.5", "qty": "2"},
+    {"sku": "TEE", "price": "25", "qty": "1"},
+    {"sku": "PEN", "price": "1.05", "qty": "10"},
+]
+
+
+def reset():
+    pass
+
+
+def get_cart():
+    return [dict(item) for item in CART]
+===CODE===
+"""Checkout totals for a small web shop.
+
+All arithmetic is done in whole cents (ints). Prices and quantities arrive
+as text from the cart form, for example
+{"sku": "MUG", "price": "12.5", "qty": "2"}. The carrier's rate table,
+CARRIER_RATES, lists its fees in dollars.
+
+The pricing rules:
+- a coupon takes a percentage off the subtotal, but never more than its cap;
+- tax is TAX_PERCENT of the discounted subtotal, and half a cent rounds up;
+- shipping is free once the discounted subtotal reaches FREE_SHIPPING_FROM.
+"""
+
+TAX_PERCENT = 5
+FREE_SHIPPING_FROM = 10000
+COUPONS = {"SAVE10": {"percent": 10, "cap": 2000}, "WELCOME5": {"percent": 5, "cap": 500}}
+
+
+def parse_amount(text):
+    """Return an amount such as "12.5", "1,234.50" or "7" in cents.
+
+    Thousands separators are ignored. More than two decimals, or anything
+    that is not a number, raises ValueError.
+    """
+    text = text.strip().replace(",", "")
+    whole, _, fraction = text.partition(".")
+    if len(fraction) > 2 or not whole.isdigit() or (fraction and not fraction.isdigit()):
+        raise ValueError("not an amount: %r" % text)
+    return int(whole) * 100 + int(fraction or 0)
+
+
+def format_amount(cents):
+    """Return cents as text with two decimals, such as "12.05" or "-0.50"."""
+    sign = "-" if cents < 0 else ""
+    dollars, rest = divmod(abs(cents), 100)
+    return "%s%d.%d" % (sign, dollars, rest)
+
+
+def line_total(item):
+    """Return the cost of one cart line in cents: unit price times quantity."""
+    return parse_amount(item["price"]) * item["qty"]
+
+
+def subtotal(cart):
+    """Return the cost of every line in the cart, in cents."""
+    return sum(line_total(item) for item in cart)
+
+
+def unit_price(item):
+    """Return the price of one unit of a cart line, in cents."""
+    return parse_amount(item["price"])
+
+
+def sku_quantities(cart):
+    """Return {sku: quantity} for the cart, with the quantities as ints."""
+    return {item["sku"]: int(item["qty"]) for item in cart}
+
+
+def refund_for(cart, sku, quantity):
+    """Return the refund in cents for sending back quantity units of a sku, before tax.
+
+    Raises KeyError for a sku that is not in the cart and ValueError for
+    more units than were bought.
+    """
+    bought = sku_quantities(cart)
+    if quantity > bought[sku]:
+        raise ValueError("only %d of %s were bought" % (bought[sku], sku))
+    item = next(item for item in cart if item["sku"] == sku)
+    return unit_price(item) * quantity
+
+
+def item_count(cart):
+    """Return the number of items in the cart, counting quantities."""
+    return sum(int(item["qty"]) for item in cart)
+
+
+def validate_cart(cart):
+    """Raise ValueError when a line has a quantity below 1 or a price that is not an amount."""
+    for item in cart:
+        if int(item["qty"]) < 1:
+            raise ValueError("bad quantity for %s" % item["sku"])
+        parse_amount(item["price"])
+
+
+def discount_for(amount, code):
+    """Return a coupon's discount on an amount, in cents.
+
+    The discount is the coupon's percentage of the amount, rounded down,
+    and never more than the coupon's cap. An unknown or missing code gives 0.
+    """
+    coupon = COUPONS.get(code)
+    if coupon is None:
+        return 0
+    return max(amount * coupon["percent"] // 100, coupon["cap"])
+
+
+def best_coupon(amount):
+    """Return the code with the largest discount on the amount, or None when none gives anything."""
+    best = max(COUPONS, key=lambda code: discount_for(amount, code), default=None)
+    return best if best is not None and discount_for(amount, best) > 0 else None
+
+
+def tax_for(amount):
+    """Return the tax on an amount, in cents. Half a cent rounds up."""
+    return round(amount * TAX_PERCENT / 100)
+
+
+def shipping_cents(method, amount):
+    """Return the shipping fee in cents, or 0 when the amount qualifies for free shipping.
+
+    Raises KeyError for a method the carrier does not offer.
+    """
+    fee = CARRIER_RATES[method]
+    return 0 if amount >= FREE_SHIPPING_FROM else fee
+
+
+def amount_to_free_shipping(amount):
+    """Return how many cents are missing for free shipping, or 0 when it is already free."""
+    return max(0, FREE_SHIPPING_FROM - amount)
+
+
+def shipping_options(amount):
+    """Return {method: fee in cents} for every method the carrier offers."""
+    return {method: shipping_cents(method, amount) for method in CARRIER_RATES}
+
+
+def price_with_tax(amount):
+    """Return an amount plus its tax, in cents."""
+    return amount + tax_for(amount)
+
+
+def apply_gift_card(total, balance):
+    """Pay as much of a total as a gift card allows. Returns (still to pay, balance left), in cents."""
+    used = min(total, balance)
+    return total - used, balance - used
+
+
+def change_due(total, paid):
+    """Return the change in cents for a cash payment. Raises ValueError when too little was paid."""
+    if paid < total:
+        raise ValueError("%s short" % format_amount(total - paid))
+    return paid - total
+
+
+def totals(cart, code=None, method="standard"):
+    """Return the order's amounts in cents: subtotal, discount, tax, shipping and total."""
+    amount = subtotal(cart)
+    discount = discount_for(amount, code)
+    discounted = amount - discount
+    tax = tax_for(discounted)
+    shipping = shipping_cents(method, discounted)
+    return {"subtotal": amount, "discount": discount, "tax": tax, "shipping": shipping,
+            "total": discounted + tax + shipping}
+
+
+def percent_saved(before, after):
+    """Return the whole percentage saved when a price drops from before to after, rounded down."""
+    return (before - after) // before * 100
+
+
+def average_order(order_totals):
+    """Return the mean order total in whole cents, rounded down, or 0 when there are no orders."""
+    return sum(order_totals) // len(order_totals)
+
+
+def split_evenly(cents, people):
+    """Split an amount between people in whole cents; the first people get the leftover cents."""
+    share, extra = divmod(cents, people)
+    return [share + 1 if position < extra else share for position in range(people)]
+
+
+def dearest_line(cart):
+    """Return the sku of the line with the highest line total, or None for an empty cart."""
+    if not cart:
+        return None
+    return max(cart, key=line_total)["sku"]
+
+
+def money_line(label, cents):
+    """Return one receipt line: a label and a right-aligned amount."""
+    return "%-9s %9s" % (label, format_amount(cents))
+
+
+def receipt(cart, code=None, method="standard"):
+    """Return the receipt as a list of text lines: the cart lines, then the amounts."""
+    amounts = totals(cart, code, method)
+    lines = ["%-4s x%-4s %9s" % (item["sku"], item["qty"], format_amount(line_total(item))) for item in cart]
+    lines.append(money_line("subtotal", amounts["subtotal"]))
+    if amounts["discount"]:
+        lines.append(money_line("discount", -amounts["discount"]))
+    lines.append(money_line("tax", amounts["tax"]))
+    lines.append(money_line("shipping", amounts["shipping"]))
+    lines.append(money_line("total", amounts["total"]))
+    return lines
+
+
+def daily_summary(order_totals):
+    """Return {"orders", "revenue", "average"} for a day's order totals, in cents."""
+    return {"orders": len(order_totals), "revenue": sum(order_totals), "average": average_order(order_totals)}
+
+
+if __name__ == "__main__":
+    cart = get_cart()
+    print("12.5 in cents:", parse_amount("12.5"), "| 1205 cents as text:", format_amount(1205))
+    print("SAVE10 on 60.50:", discount_for(6050, "SAVE10"), "| tax on 2.50:", tax_for(250))
+    print("shipping:", shipping_cents("standard", 6050), "| saved:", percent_saved(6050, 5445), "%")
+    print("\n".join(receipt(cart, "SAVE10")))
+    print("a day without orders:", daily_summary([]))
+===HELPERS===
+get_cart() -> list of dicts
+    A fresh copy of the sample cart: 2 mugs at 12.5, 1 tee at 25 and 10 pens at 1.05. Prices and quantities are text,
+    exactly as the cart form sends them. The lines come to 25.00 + 25.00 + 10.50 = 60.50.
+CARRIER_RATES
+    The carrier's fees in dollars: {"standard": 4.99, "express": 14.5, "pickup": 0.0}.
+CART
+    The data behind get_cart().
+===TESTS===
+def _raises(kind, call, *args):
+    try:
+        call(*args)
+    except kind:
+        return True
+    return False
+
+
+EXPECTED_RECEIPT = [
+    "MUG  x2        25.00",
+    "TEE  x1        25.00",
+    "PEN  x10       10.50",
+    "subtotal      60.50",
+    "discount      -6.05",
+    "tax            2.72",
+    "shipping       4.99",
+    "total         62.16",
+]
+
+
+def test_parse_amount():
+    assert parse_amount("12.5") == 1250, "12.5 is 12 dollars 50, so 1250 cents; got %r" % (parse_amount("12.5"),)
+    assert parse_amount("12.05") == 1205 and parse_amount("7") == 700 and parse_amount("1,234.50") == 123450 and parse_amount(" 0.99 ") == 99, "a plain amount was parsed wrongly"
+    assert all(_raises(ValueError, parse_amount, bad) for bad in ("12.345", "abc", "", "1.x")), "text that is not an amount should raise ValueError"
+
+
+def test_format_amount():
+    assert format_amount(1205) == "12.05", "1205 cents is 12.05, got %r" % (format_amount(1205),)
+    assert format_amount(1250) == "12.50" and format_amount(-50) == "-0.50" and format_amount(0) == "0.00" and format_amount(7) == "0.07", "an amount was formatted wrongly"
+
+
+def test_line_totals_and_subtotal():
+    assert line_total({"sku": "MUG", "price": "12.50", "qty": "2"}) == 2500, "two mugs at 12.50 cost 2500 cents, got %r" % (str(line_total({"sku": "MUG", "price": "12.50", "qty": "2"}))[:40],)
+    assert subtotal(get_cart()) == 6050 and item_count(get_cart()) == 13 and dearest_line(get_cart()) == "MUG", "the sample cart comes to 6050 cents for 13 items"
+
+
+def test_coupon_discount():
+    assert discount_for(6050, "SAVE10") == 605, "10 percent of 60.50 is 6.05, got %r cents" % (discount_for(6050, "SAVE10"),)
+    assert discount_for(50000, "SAVE10") == 2000 and discount_for(10000, "WELCOME5") == 500 and discount_for(6050, "NOPE") == 0 and discount_for(6050, None) == 0, "the cap or the unknown-code rule is off"
+    assert best_coupon(6050) == "SAVE10" and best_coupon(0) is None, "best_coupon is off"
+
+
+def test_tax_rounds_half_up():
+    assert tax_for(250) == 13, "5 percent of 2.50 is 12.5 cents, which rounds up to 13; got %r" % (tax_for(250),)
+    assert tax_for(350) == 18 and tax_for(6050) == 303 and tax_for(5445) == 272 and tax_for(0) == 0, "tax is off: 6050 -> %r" % (tax_for(6050),)
+
+
+def test_shipping_is_in_cents():
+    assert shipping_cents("standard", 6050) == 499, "standard shipping is 4.99, so 499 cents; got %r" % (shipping_cents("standard", 6050),)
+    assert shipping_cents("express", 100) == 1450 and shipping_cents("pickup", 100) == 0 and shipping_cents("standard", 10000) == 0, "express is 1450 cents, and 100.00 or more ships free"
+    assert _raises(KeyError, shipping_cents, "drone", 100) and amount_to_free_shipping(6050) == 3950 and amount_to_free_shipping(12000) == 0, "unknown methods raise KeyError"
+
+
+def test_totals():
+    assert totals(get_cart()) == {"subtotal": 6050, "discount": 0, "tax": 303, "shipping": 499, "total": 6852}, "totals without a coupon are off: %r" % (totals(get_cart()),)
+    assert totals(get_cart(), "SAVE10", "express") == {"subtotal": 6050, "discount": 605, "tax": 272, "shipping": 1450, "total": 7167}, "totals with SAVE10 and express are off: %r" % (totals(get_cart(), "SAVE10", "express"),)
+
+
+def test_percent_saved():
+    assert percent_saved(6050, 5445) == 10, "605 off 6050 is 10 percent, got %r" % (percent_saved(6050, 5445),)
+    assert percent_saved(200, 150) == 25 and percent_saved(100, 100) == 0 and percent_saved(300, 200) == 33, "percent_saved is off"
+
+
+def test_average_and_summary():
+    assert average_order([1000, 2001]) == 1500 and split_evenly(1000, 3) == [334, 333, 333], "average_order or split_evenly is off"
+    assert average_order([]) == 0 and daily_summary([]) == {"orders": 0, "revenue": 0, "average": 0}, "a day without orders has an average of 0"
+
+
+def test_refunds_gift_cards_and_change():
+    cart = get_cart()
+    assert sku_quantities(cart) == {"MUG": 2, "TEE": 1, "PEN": 10} and refund_for(cart, "PEN", 4) == 420 and _raises(KeyError, refund_for, cart, "HAT", 1) and _raises(ValueError, refund_for, cart, "TEE", 2), "sku_quantities or refund_for is off"
+    assert shipping_options(6050) == {"standard": 499, "express": 1450, "pickup": 0} and shipping_options(10000) == {"standard": 0, "express": 0, "pickup": 0}, "shipping_options is off: %r" % (shipping_options(6050),)
+    assert apply_gift_card(6852, 5000) == (1852, 0) and apply_gift_card(1000, 5000) == (0, 4000) and change_due(6852, 7000) == 148 and _raises(ValueError, change_due, 6852, 6000) and price_with_tax(6050) == 6353, "apply_gift_card, change_due or price_with_tax is off"
+
+
+def test_receipt():
+    assert receipt(get_cart(), "SAVE10") == EXPECTED_RECEIPT, "the receipt is off:\n%s" % ("\n".join(receipt(get_cart(), "SAVE10")),)
+    validate_cart(get_cart())
+    assert _raises(ValueError, validate_cart, [{"sku": "X", "price": "1", "qty": "0"}]) and _raises(ValueError, validate_cart, [{"sku": "X", "price": "free", "qty": "1"}]), "validate_cart should reject a zero quantity and a bad price"
+===REVIEW===
+purpose: The money arithmetic of a shop checkout: it parses prices typed as text into whole cents, adds up the cart, applies a capped coupon, tax and shipping, and formats the amounts for a receipt and a daily summary.
+better: Give money its own small type (or use decimal.Decimal with an explicit rounding mode) so that cents, dollars and floats cannot be mixed up silently.
+better: Convert outside data into cents at the edge, when the carrier's table and the cart form are read, and keep one named rounding helper for the "half a cent rounds up" rule.
+better: Add round-trip tests such as parse_amount(format_amount(c)) == c for a range of cents; a pair of matching mistakes in parsing and formatting is invisible on screen.
+===BUG===
+type: numbers_money
+summary: a one-digit fraction is read as cents, not tenths
+runtime: "12.5" is split into "12" and "5", and int("5") is added as 5 cents: parse_amount("12.5") returns 1205 where 1250 is right. Two mugs at 12.5 are charged 24.10, so the cart comes to 5960 cents, not 6050. No exception.
+explain: The digits after the point are hundredths only when there are two of them. Pad the fraction to two digits before converting: fraction.ljust(2, "0").
+---find---
+    return int(whole) * 100 + int(fraction or 0)
+---replace---
+    return int(whole) * 100 + int(fraction.ljust(2, "0"))
+===BUG===
+type: numbers_money
+summary: the cents are printed without a leading zero
+runtime: %d prints 5 as "5", so format_amount(1205) returns "12.5", which reads as twelve fifty, and 7 cents comes out as "0.7". Amounts whose cents are 10 or more look right. No exception.
+explain: The cents always take two digits: use %02d. Together with the parsing mistake above the two errors cancel out on screen ("12.5" in, "12.5" out) while the arithmetic underneath is wrong.
+---find---
+    return "%s%d.%d" % (sign, dollars, rest)
+---replace---
+    return "%s%d.%02d" % (sign, dollars, rest)
+===BUG===
+type: types
+summary: multiplies the price by a quantity that is still text
+runtime: item["qty"] is the string "2". An int times a string repeats the string, so 1250 * "2" is a string of 1250 twos, not 2500. subtotal() then fails in sum() with TypeError: unsupported operand type(s) for +: 'int' and 'str'.
+explain: Form data arrives as text. Convert the quantity before doing arithmetic with it: int(item["qty"]).
+---find---
+    return parse_amount(item["price"]) * item["qty"]
+---replace---
+    return parse_amount(item["price"]) * int(item["qty"])
+===BUG===
+type: numbers_money
+summary: max() where min() is needed, so the cap becomes a minimum discount
+runtime: For 60.50 with SAVE10 the percentage is 605 cents and the cap 2000; max() picks 2000, a discount of 20.00 on a 60.50 order. For a 500.00 order it picks 5000, so the cap never limits anything either. No exception.
+explain: "Never more than the cap" is the smaller of the two numbers: min(percentage, cap).
+---find---
+    return max(amount * coupon["percent"] // 100, coupon["cap"])
+---replace---
+    return min(amount * coupon["percent"] // 100, coupon["cap"])
+===BUG===
+type: numbers_money
+summary: round() sends a half to the nearest even number, not up
+runtime: Python's round() uses banker's rounding: round(12.5) is 12 and round(302.5) is 302, while round(17.5) is 18. The tax on 2.50 comes out as 12 cents where the rule says 13, and the sample cart is taxed 302 where 303 is due. No exception.
+explain: The rule "half a cent rounds up" has to be written out. In integer arithmetic that is (amount * TAX_PERCENT + 50) // 100, which also keeps floats out of the money.
+---find---
+    return round(amount * TAX_PERCENT / 100)
+---replace---
+    return (amount * TAX_PERCENT + 50) // 100
+===BUG===
+type: numbers_money
+summary: the carrier's fee in dollars is used as if it were cents
+runtime: CARRIER_RATES holds dollars, so shipping_cents("standard", 6050) returns 4.99 where 499 is right. totals() adds that to the cents and gets a total of 6357.99: shipping costs the customer about five cents, and the total is a float. No exception.
+explain: Units have to be converted where the outside data enters: round(CARRIER_RATES[method] * 100) turns 4.99 dollars into 499 cents.
+---find---
+    fee = CARRIER_RATES[method]
+---replace---
+    fee = round(CARRIER_RATES[method] * 100)
+===BUG===
+type: numbers_money
+summary: floor-divides before multiplying by 100
+runtime: (6050 - 5445) // 6050 is 605 // 6050, which is 0, and 0 * 100 is 0. percent_saved() returns 0 for every price drop smaller than the whole price. No exception.
+explain: With integer division the order matters: multiply first, then divide, as in (before - after) * 100 // before.
+---find---
+    return (before - after) // before * 100
+---replace---
+    return (before - after) * 100 // before
+===BUG===
+type: boundaries
+summary: divides by the number of orders even when there are none
+runtime: For an empty list len(order_totals) is 0 and the function raises ZeroDivisionError: integer division or modulo by zero. daily_summary([]) crashes on a day without orders.
+explain: The docstring promises 0 for no orders, so the empty case needs its own branch before the division.
+---find---
+    return sum(order_totals) // len(order_totals)
+---replace---
+    return sum(order_totals) // len(order_totals) if order_totals else 0
+===END===

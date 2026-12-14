@@ -1,0 +1,64 @@
+===META===
+topic: error_handling
+level: drill
+try: parse_age("abc")
+===TITLE===
+Average age from a sign-up sheet
+===TASK===
+average_age(entries) should average the valid ages and skip entries that are not a whole number from 0 to 130.
+===SETUP===
+ENTRIES = ["34", "27", "abc", "41", "", "200"]
+
+
+def reset():
+    pass
+===CODE===
+def parse_age(text):
+    """Return the age as an int. Raises ValueError unless text is a whole number from 0 to 130."""
+    if not text.isdigit() or int(text) > 130:
+        return ValueError("not a valid age: %r" % (text,))
+    return int(text)
+
+
+def average_age(entries):
+    """Return the mean of the valid ages, skipping bad entries (0.0 if none are valid)."""
+    ages = []
+    for text in entries:
+        try:
+            ages.append(parse_age(text))
+        except ValueError:
+            continue
+    return sum(ages) / len(ages) if ages else 0.0
+
+
+if __name__ == "__main__":
+    print("average age:", average_age(ENTRIES))
+===HELPERS===
+ENTRIES
+    Sample input: ["34", "27", "abc", "41", "", "200"]. The valid ages are 34, 27 and 41, whose mean is 34.0.
+===TESTS===
+def test_average_skips_bad_entries():
+    assert average_age(ENTRIES) == 34.0, "the mean of 34, 27 and 41 is 34.0, got %r" % (average_age(ENTRIES),)
+
+
+def test_parse_age_raises():
+    assert parse_age("41") == 41, "41 is a valid age"
+    for bad in ("abc", "", "200"):
+        try:
+            got = parse_age(bad)
+        except ValueError:
+            continue
+        assert False, "parse_age(%r) should raise ValueError, but it returned %r" % (bad, got)
+
+
+def test_nothing_valid():
+    assert average_age(["x", ""]) == 0.0, "no valid ages should give 0.0"
+===BUG===
+summary: returns the ValueError instead of raising it
+runtime: For "abc" the function builds a ValueError object and returns it like any other value. No exception is raised, so the except clause in average_age() never runs and the exception object is appended to ages. sum() then raises TypeError: unsupported operand type(s) for +: 'int' and 'ValueError'.
+explain: An exception only interrupts the program when it is raised. "return ValueError(...)" hands the caller an object; "raise ValueError(...)" is what the docstring describes.
+---find---
+        return ValueError("not a valid age: %r" % (text,))
+---replace---
+        raise ValueError("not a valid age: %r" % (text,))
+===END===

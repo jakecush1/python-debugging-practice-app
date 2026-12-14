@@ -1,0 +1,75 @@
+===META===
+topic: retries_limits
+level: drill
+try: post_invoice("order-7")
+===TITLE===
+Retry until the invoice is created
+===TASK===
+create_invoice(order_id) should retry after a timeout and stop as soon as one call succeeds, so that exactly one invoice exists per order.
+===SETUP===
+INVOICES = []
+_state = {"calls": 0, "flaky": set()}
+
+
+def reset():
+    INVOICES.clear()
+    _state["calls"] = 0
+    _state["flaky"] = {"order-7"}
+
+
+def post_invoice(order_id):
+    _state["calls"] += 1
+    if _state["calls"] > 50:
+        raise RuntimeError("post_invoice called more than 50 times (infinite loop?)")
+    if order_id in _state["flaky"]:
+        _state["flaky"].discard(order_id)
+        raise TimeoutError("the billing API timed out for %s" % order_id)
+    INVOICES.append(order_id)
+    return "inv-%d" % len(INVOICES)
+
+
+reset()
+===CODE===
+def create_invoice(order_id, attempts=3):
+    """Create the invoice for an order and return its id.
+
+    post_invoice() is tried up to attempts times. A call that raises
+    TimeoutError is tried again; the first call that works is the last.
+    Returns None when every attempt timed out.
+    """
+    invoice_id = None
+    for attempt in range(attempts):
+        try:
+            invoice_id = post_invoice(order_id)
+        except TimeoutError:
+            continue
+    return invoice_id
+
+
+if __name__ == "__main__":
+    print("invoice for order-7:", create_invoice("order-7"))
+    print("invoices on the billing system:", INVOICES)
+===HELPERS===
+post_invoice(order_id) -> "inv-1"
+    Fake billing API. Creates an invoice, records the order id in INVOICES and returns the invoice's id.
+    For "order-7" the first call raises TimeoutError; the next one works.
+INVOICES
+    The order id of every invoice created so far. An order invoiced twice appears twice.
+===TESTS===
+def test_one_invoice_after_a_timeout():
+    create_invoice("order-7")
+    assert INVOICES == ["order-7"], "order-7 should be invoiced once, got %r" % (INVOICES,)
+
+
+def test_one_invoice_without_trouble():
+    assert create_invoice("order-1") == "inv-1" and INVOICES == ["order-1"], "an order with no timeout should be invoiced once, got %r" % (INVOICES,)
+===BUG===
+summary: the loop keeps calling the API after a call has succeeded
+runtime: Nothing ends the loop when post_invoice() works, so all three attempts run. For order-1 the API is called three times and creates three invoices; the function returns the last id, "inv-3". For order-7 the first call times out and the next two both create an invoice. No exception.
+explain: A retry loop has to stop at the first success. A break right after the successful call does that.
+---find---
+            invoice_id = post_invoice(order_id)
+---replace---
+            invoice_id = post_invoice(order_id)
+            break
+===END===

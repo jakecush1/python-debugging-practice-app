@@ -1,0 +1,365 @@
+===META===
+topic: loops_scope
+level: long
+try: [rule["name"] for rule in RULES]
+===TITLE===
+Alert rules engine
+===TASK===
+evaluate(readings) should apply every alert rule to every host's readings and report the right alerts, counts and worst host, one host at a time and one rule at a time.
+===SETUP===
+RULES = [
+    {"name": "cpu", "metric": "cpu", "limit": 90},
+    {"name": "memory", "metric": "mem", "limit": 80},
+    {"name": "disk", "metric": "disk", "limit": 95},
+]
+READINGS = {
+    "web-1": [{"cpu": 40, "mem": 50, "disk": 60}, {"cpu": 95, "mem": 55, "disk": 60}, {"cpu": 97, "mem": 60, "disk": 61}],
+    "web-2": [{"cpu": 30, "mem": 85, "disk": 70}, {"cpu": 35, "mem": 70, "disk": 70}],
+    "db-1": [{"cpu": 20, "mem": 40, "disk": 96}, {"cpu": 25, "mem": 45, "disk": 97}, {"cpu": 22, "mem": 41, "disk": 98}],
+    "cache-1": [{"cpu": 10, "mem": 20, "disk": 30}],
+    "batch-1": [],
+}
+
+
+def reset():
+    pass
+
+
+def get_readings():
+    return {host: [dict(sample) for sample in samples] for host, samples in READINGS.items()}
+===CODE===
+"""A small alerting engine.
+
+readings maps a host name to its samples, oldest first. A sample is a dict
+of metric values, for example {"cpu": 95, "mem": 55, "disk": 60}. A rule
+is {"name": ..., "metric": ..., "limit": ...}: a sample breaks the rule
+when its value for that metric is above the limit.
+"""
+
+
+def breaks(rule, sample):
+    """True when the sample's value for the rule's metric is above the rule's limit."""
+    return sample.get(rule["metric"], 0) > rule["limit"]
+
+
+def make_checks(rules):
+    """Return {rule name: function} where each function takes a sample and says whether it breaks that rule."""
+    checks = {}
+    for rule in rules:
+        checks[rule["name"]] = lambda sample: breaks(rule, sample)
+    return checks
+
+
+def broken_rules(rules, sample):
+    """Return the names of the rules one sample breaks, in rule order."""
+    return [rule["name"] for rule in rules if breaks(rule, sample)]
+
+
+def any_breach(rules, samples):
+    """True when at least one of the samples breaks at least one rule."""
+    for sample in samples:
+        if broken_rules(rules, sample):
+            return True
+        return False
+    return False
+
+
+def hosts_with_breaches(rules, readings):
+    """Return the hosts that have at least one breaching sample, in input order."""
+    return [host for host, samples in readings.items() if any_breach(rules, samples)]
+
+
+def breach_counts(rules, readings):
+    """Return {host: number of samples that break at least one rule}, for every host."""
+    counts = {}
+    count = 0
+    for host, samples in readings.items():
+        for sample in samples:
+            if broken_rules(rules, sample):
+                count += 1
+        counts[host] = count
+    return counts
+
+
+def latest_values(readings, metric):
+    """Return {host: the metric's value in the host's newest sample}.
+
+    A host with no samples is left out.
+    """
+    latest = {}
+    for host, samples in readings.items():
+        for sample in samples:
+            value = sample[metric]
+        latest[host] = value
+    return latest
+
+
+def streak(rule, samples):
+    """Return the length of the run of breaching samples at the end of the list.
+
+    Three samples of which only the last two break the rule give 2. The
+    count stops at the first sample, going backwards, that is within the limit.
+    """
+    length = 0
+    for sample in reversed(samples):
+        if not breaks(rule, sample):
+            continue
+        length += 1
+    return length
+
+
+def sustained(rules, readings, minimum=2):
+    """Return (host, rule name) pairs whose current streak is at least minimum samples long."""
+    pairs = []
+    for host, samples in readings.items():
+        for rule in rules:
+            if streak(rule, samples) >= minimum:
+                pairs.append((host, rule["name"]))
+    return pairs
+
+
+def quiet_hosts(rules, readings):
+    """Remove the hosts without any breach from a list of host names and return what is left.
+
+    Works on a list of the host names, which the caller may keep using.
+    """
+    hosts = list(readings)
+    for host in hosts:
+        if not any_breach(rules, readings[host]):
+            hosts.remove(host)
+    return hosts
+
+
+def worst_host(rules, readings):
+    """Return the host with the most breaching samples, or None when nothing breaches.
+
+    A tie goes to the host that comes first in readings.
+    """
+    counts = breach_counts(rules, readings)
+    best = None
+    for host in readings:
+        if counts[host] > 0 and (best is None or counts[host] > counts[best]):
+            best = host
+    return best
+
+
+def peak(readings, metric):
+    """Return (host, value) for the highest value of a metric in any sample, or None for no samples."""
+    top = None
+    for host, samples in readings.items():
+        for sample in samples:
+            if top is None or sample[metric] > top[1]:
+                top = (host, sample[metric])
+    return top
+
+
+def sample_total(readings):
+    """Return the number of samples across all hosts."""
+    return sum(len(samples) for samples in readings.values())
+
+
+def averages(readings, metric):
+    """Return {host: mean of the metric over its samples, rounded to 1 place}, skipping hosts with no samples."""
+    result = {}
+    for host, samples in readings.items():
+        if samples:
+            result[host] = round(sum(sample[metric] for sample in samples) / len(samples), 1)
+    return result
+
+
+def rule_by_name(rules, name):
+    """Return the rule with that name, or None when there is no such rule."""
+    for rule in rules:
+        if rule["name"] == name:
+            return rule
+    return None
+
+
+def breaches_by_rule(rules, readings):
+    """Return {rule name: number of samples, over all hosts, that break that rule}."""
+    totals = {rule["name"]: 0 for rule in rules}
+    for samples in readings.values():
+        for sample in samples:
+            for name in broken_rules(rules, sample):
+                totals[name] += 1
+    return totals
+
+
+def first_breach(rules, samples):
+    """Return the position of the first sample that breaks a rule, or None when none does."""
+    for position, sample in enumerate(samples):
+        if broken_rules(rules, sample):
+            return position
+    return None
+
+
+def silent_hosts(readings):
+    """Return the hosts that sent no samples at all, in input order."""
+    return [host for host, samples in readings.items() if not samples]
+
+
+def alert_lines(rules, readings):
+    """Return one line per sustained breach, such as "web-1: cpu above 90 for 2 samples"."""
+    lines = []
+    for host, name in sustained(rules, readings):
+        rule = rule_by_name(rules, name)
+        lines.append("%s: %s above %d for %d samples" % (host, name, rule["limit"], streak(rule, readings[host])))
+    return lines
+
+
+def evaluate(rules, readings):
+    """Return the engine's report as a dict.
+
+    Keys: hosts (those with a breach), counts ({host: breaching samples}),
+    worst (host name), sustained ((host, rule) pairs) and latest_cpu.
+    """
+    return {
+        "hosts": hosts_with_breaches(rules, readings),
+        "counts": breach_counts(rules, readings),
+        "worst": worst_host(rules, readings),
+        "sustained": sustained(rules, readings),
+        "latest_cpu": latest_values(readings, "cpu"),
+    }
+
+
+if __name__ == "__main__":
+    readings = get_readings()
+    checks = make_checks(RULES)
+    hot = {"cpu": 99, "mem": 10, "disk": 10}
+    print("a sample with cpu 99 breaks:", [name for name, check in checks.items() if check(hot)])
+    print("hosts with breaches:", hosts_with_breaches(RULES, readings))
+    print("breach counts:", breach_counts(RULES, readings))
+    print("latest cpu:", latest_values(readings, "cpu"))
+    print("still noisy:", quiet_hosts(RULES, readings), "| worst:", worst_host(RULES, readings))
+    print("\n".join(alert_lines(RULES, readings)))
+===HELPERS===
+get_readings() -> {host: [samples]}
+    A fresh copy of the sample readings for five hosts. web-1's cpu climbs to 95 and 97, web-2's first sample has
+    mem 85, db-1's disk is above 95 in all three samples, cache-1 is calm and batch-1 has no samples at all.
+RULES
+    Three rules: cpu above 90, mem above 80 (named "memory") and disk above 95.
+READINGS
+    The data behind get_readings().
+===TESTS===
+def test_each_check_uses_its_own_rule():
+    checks = make_checks(RULES)
+    hot_cpu = {"cpu": 99, "mem": 10, "disk": 10}
+    assert [name for name, check in checks.items() if check(hot_cpu)] == ["cpu"], "a sample with only cpu high should break only the cpu rule, got %r" % ([name for name, check in checks.items() if check(hot_cpu)],)
+    assert checks["disk"]({"cpu": 0, "mem": 0, "disk": 99}) and not checks["memory"]({"cpu": 0, "mem": 80, "disk": 0}), "the disk or memory check is off"
+
+
+def test_any_breach_looks_at_every_sample():
+    readings = get_readings()
+    assert any_breach(RULES, readings["web-1"]), "web-1's later samples break the cpu rule"
+    assert hosts_with_breaches(RULES, readings) == ["web-1", "web-2", "db-1"], "three hosts have breaches, got %r" % (hosts_with_breaches(RULES, readings),)
+
+
+def test_breach_counts_are_per_host():
+    assert breach_counts(RULES, get_readings()) == {"web-1": 2, "web-2": 1, "db-1": 3, "cache-1": 0, "batch-1": 0}, "counts are off: %r" % (breach_counts(RULES, get_readings()),)
+
+
+def test_latest_values_skip_hosts_without_samples():
+    assert latest_values(get_readings(), "cpu") == {"web-1": 97, "web-2": 35, "db-1": 22, "cache-1": 10}, "latest cpu values are off: %r" % (latest_values(get_readings(), "cpu"),)
+    assert latest_values({"empty-first": [], "b": [{"cpu": 5}]}, "cpu") == {"b": 5}, "a first host with no samples should simply be left out"
+
+
+def test_streak_stops_at_the_first_calm_sample():
+    cpu = RULES[0]
+    assert streak(cpu, get_readings()["web-1"]) == 2, "web-1 ends with two breaching samples"
+    assert streak(cpu, [{"cpu": 95}, {"cpu": 10}, {"cpu": 96}]) == 1, "only the last sample counts once a calm one is met, got %r" % (streak(cpu, [{"cpu": 95}, {"cpu": 10}, {"cpu": 96}]),)
+    assert streak(cpu, [{"cpu": 95}, {"cpu": 10}]) == 0 and streak(cpu, []) == 0, "a list that ends calm, or is empty, has no streak"
+
+
+def test_quiet_hosts_are_all_removed():
+    assert quiet_hosts(RULES, get_readings()) == ["web-1", "web-2", "db-1"], "cache-1 and batch-1 are both quiet, got %r" % (quiet_hosts(RULES, get_readings()),)
+
+
+def test_worst_and_sustained():
+    readings = get_readings()
+    assert worst_host(RULES, readings) == "db-1" and worst_host(RULES, {"calm": [{"cpu": 1, "mem": 1, "disk": 1}]}) is None, "worst host is off: %r" % (worst_host(RULES, readings),)
+    assert sustained(RULES, readings) == [("web-1", "cpu"), ("db-1", "disk")], "sustained breaches are off: %r" % (sustained(RULES, readings),)
+
+
+def test_report_and_helpers():
+    readings = get_readings()
+    report = evaluate(RULES, readings)
+    assert report["hosts"] == ["web-1", "web-2", "db-1"] and report["worst"] == "db-1" and report["counts"]["web-2"] == 1, "report is off: %r" % (report,)
+    assert alert_lines(RULES, readings) == ["web-1: cpu above 90 for 2 samples", "db-1: disk above 95 for 3 samples"], "alert lines are off: %r" % (alert_lines(RULES, readings),)
+    assert peak(readings, "disk") == ("db-1", 98) and sample_total(readings) == 9 and averages(readings, "mem")["web-2"] == 77.5, "peak, sample_total or averages is off"
+    assert breaches_by_rule(RULES, readings) == {"cpu": 2, "memory": 1, "disk": 3} and silent_hosts(readings) == ["batch-1"], "breaches_by_rule or silent_hosts is off"
+    assert first_breach(RULES, readings["web-1"]) == 1 and first_breach(RULES, readings["cache-1"]) is None and rule_by_name(RULES, "nope") is None, "first_breach or rule_by_name is off"
+===REVIEW===
+purpose: A small alerting engine: for each host it checks metric samples against threshold rules and reports which hosts breach, how often, for how long in a row, the latest values and the worst host.
+better: Replace the hand-written flag-and-counter loops with any(), sum() and comprehensions, which have no state to forget between iterations.
+better: Decide what "no samples" means for each function and test it; several functions only work by accident when a host has an empty list.
+better: Give Rule and Sample small classes (or dataclasses) so that a misspelled metric name fails loudly instead of counting as 0.
+===BUG===
+type: loops_scope
+summary: every lambda sees the loop variable's final value
+runtime: The lambdas do not remember which rule they were made for; they all read the variable rule when called, and after the loop it holds the last rule, disk. All three checks therefore test the disk limit: a sample with cpu 99 breaks none of them, and a sample with disk 99 "breaks" cpu, memory and disk alike. No exception.
+explain: A closure captures the variable, not the value it had. Bind the current rule as a default argument: lambda sample, rule=rule: breaks(rule, sample).
+---find---
+        checks[rule["name"]] = lambda sample: breaks(rule, sample)
+---replace---
+        checks[rule["name"]] = lambda sample, rule=rule: breaks(rule, sample)
+===BUG===
+type: loops_scope
+summary: a return inside the loop decides after the first sample
+runtime: The "return False" is inside the for loop, so the function answers as soon as it has looked at one sample. web-1's first sample is calm, so any_breach() returns False without seeing the two hot samples after it. hosts_with_breaches() returns ["web-2", "db-1"]. No exception.
+explain: "None of them" can only be concluded after the loop has looked at all of them. The return False that follows the loop is enough; the one inside has to go.
+---find---
+            return True
+        return False
+    return False
+---replace---
+            return True
+    return False
+===BUG===
+type: loops_scope
+summary: the counter is not reset for the next host
+runtime: count is set to 0 once, before the outer loop, and keeps growing. Each host is recorded with the running total so far: {"web-1": 2, "web-2": 3, "db-1": 6, "cache-1": 6, "batch-1": 6}. Hosts with no breaches at all appear to have six, and worst_host() picks the wrong host. No exception.
+explain: A counter that belongs to one host has to start at zero for each host: the assignment goes inside the outer loop.
+---find---
+    count = 0
+    for host, samples in readings.items():
+---replace---
+    for host, samples in readings.items():
+        count = 0
+===BUG===
+type: loops_scope
+summary: value is left over from the previous host when a host has no samples
+runtime: batch-1 has no samples, so its inner loop never runs and value still holds cache-1's 10. latest_values() reports {"batch-1": 10}, a reading that host never sent. If the first host has no samples, value does not exist yet and the function raises UnboundLocalError.
+explain: A variable that is only assigned inside a loop keeps its old value when that loop does not run. Skip hosts with no samples and read the last sample directly: samples[-1][metric].
+---find---
+    for host, samples in readings.items():
+        for sample in samples:
+            value = sample[metric]
+        latest[host] = value
+---replace---
+    for host, samples in readings.items():
+        if samples:
+            latest[host] = samples[-1][metric]
+===BUG===
+type: loops_scope
+summary: continue where break is needed, so the count does not stop at a calm sample
+runtime: Going backwards, a calm sample should end the streak. continue only skips it and carries on, so earlier breaching samples are counted as well: for cpu values 95, 10, 96 the function returns 2 where the current streak is 1, and for 95, 10 it returns 1 where it is 0. No exception.
+explain: continue moves to the next item; break leaves the loop. The streak ends at the first sample within the limit, so that is a break.
+---find---
+            continue
+        length += 1
+---replace---
+            break
+        length += 1
+===BUG===
+type: loops_scope
+summary: removes hosts from the list it is looping over
+runtime: cache-1 and batch-1 sit next to each other at the end of the list. Removing cache-1 moves batch-1 into its position, and the loop's next step is already past it, so batch-1 is never examined. quiet_hosts() returns ["web-1", "web-2", "db-1", "batch-1"]. No exception.
+explain: Removing from a list while iterating over it skips the item after each removal. Build the result with a comprehension, or loop over a copy.
+---find---
+    for host in hosts:
+        if not any_breach(rules, readings[host]):
+            hosts.remove(host)
+    return hosts
+---replace---
+    return [host for host in hosts if any_breach(rules, readings[host])]
+===END===

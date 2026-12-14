@@ -1,0 +1,140 @@
+===META===
+topic: web_crawler
+level: file
+try: get_links("/docs")
+===TITLE===
+Depth-limited docs crawler
+===TASK===
+crawl(start, max_depth) should map every live page within max_depth links of start to its depth, fetching each page once.
+===SETUP===
+SITE = {
+    "/": ["/docs", "/blog/", "/pricing#plans"],
+    "/docs": ["/docs/install", "/docs/api", "/"],
+    "/docs/install": ["/docs", "/downloads"],
+    "/docs/api": ["/docs/api/auth", "/docs#top"],
+    "/docs/api/auth": ["/docs/api"],
+    "/blog": ["/blog/launch", "/", "/old-post"],
+    "/blog/launch": ["/blog", "/pricing"],
+    "/pricing": ["/"],
+    "/downloads": ["/docs/install/"],
+}
+FETCHED = []
+_calls = {"get_links": 0}
+
+
+def reset():
+    FETCHED.clear()
+    _calls["get_links"] = 0
+
+
+def get_links(url):
+    _calls["get_links"] += 1
+    if _calls["get_links"] > 200:
+        raise RuntimeError("get_links called too many times (infinite loop?)")
+    FETCHED.append(url)
+    if url not in SITE:
+        raise LookupError("404: no page at %r" % (url,))
+    return list(SITE[url])
+===CODE===
+"""Crawl the documentation site to a fixed depth."""
+
+
+def normalise(url):
+    """Return the canonical form of a URL on this site.
+
+    Drops a #fragment and a trailing slash, so "/blog/" and "/blog#top"
+    both become "/blog". The root "/" stays "/".
+    """
+    url = url.split("#")[0]
+    if url.endswith("/"):
+        url = url[:-1]
+    return url
+
+
+def crawl(start, max_depth):
+    """Return {url: depth} for every live page within max_depth links of start.
+
+    start has depth 0. Each page is fetched once, with get_links(url).
+    A dead link (get_links raises LookupError) is left out of the result.
+    Pages at max_depth are included, but their links are not followed.
+    """
+    depths = {normalise(start): 0}
+    queue = [normalise(start)]
+    while queue:
+        url = queue.pop(0)
+        try:
+            links = get_links(url)
+        except LookupError:
+            del depths[url]
+            continue
+        if depths[url] > max_depth:
+            continue
+        for link in links:
+            link = normalise(link)
+            if link not in depths:
+                depths[link] = depths[url] + 1
+                queue.append(link)
+    return depths
+
+
+def pages_at(depths, depth):
+    """Return the sorted list of URLs found at exactly that depth."""
+    return sorted(url for url, d in depths.items() if d == depth)
+
+
+if __name__ == "__main__":
+    found = crawl("/", 2)
+    print(len(found), "pages within 2 links of /")
+    for depth in range(4):
+        print(depth, pages_at(found, depth))
+===HELPERS===
+get_links(url) -> list of str
+    The links on the page at url, exactly as written in the page. Raises LookupError (a 404) for a page
+    that does not exist. Example: get_links("/") -> ["/docs", "/blog/", "/pricing#plans"]
+    Pages exist only under their canonical URL: get_links("/blog") works, get_links("/blog/") is a 404.
+SITE
+    The whole fake site as {url: [links]}: nine pages. Links contain trailing slashes and #fragments,
+    the pages link back to each other, and "/old-post" is linked from /blog but does not exist.
+FETCHED
+    Every URL passed to get_links so far, in order. Print it after a crawl.
+===TESTS===
+def test_normalise():
+    assert normalise("/blog/") == "/blog" and normalise("/docs#top") == "/docs", "trailing slashes and fragments should be dropped"
+    assert normalise("/") == "/", 'the root should stay "/", got %r' % (normalise("/"),)
+
+
+def test_depth_two():
+    got = crawl("/", 2)
+    want = {"/": 0, "/docs": 1, "/blog": 1, "/pricing": 1, "/docs/install": 2, "/docs/api": 2, "/blog/launch": 2}
+    assert got == want, "pages or depths are off: %r" % (sorted(got.items(), key=lambda kv: (kv[1], kv[0])),)
+
+
+def test_depth_zero_is_just_the_start():
+    assert crawl("/docs", 0) == {"/docs": 0}, "max_depth 0 should return only the start page, got %r" % (crawl("/docs", 0),)
+
+
+def test_each_page_fetched_once():
+    crawl("/", 5)
+    assert len(FETCHED) == len(set(FETCHED)), "a page was fetched more than once: %r" % (FETCHED,)
+
+
+def test_dead_links_are_left_out():
+    found = crawl("/", 5)
+    assert "/old-post" not in found and len(found) == 9, "expected the 9 live pages and no dead link, got %d pages" % len(found)
+===BUG===
+summary: strips the slash from the root URL too
+runtime: normalise("/") removes the only character and returns "". crawl then calls get_links(""), which is a 404, deletes the start page from the result and returns {}. The demo prints 0 pages.
+explain: The docstring says the root stays "/". The trailing slash should only be removed when the URL is longer than one character.
+---find---
+    if url.endswith("/"):
+---replace---
+    if len(url) > 1 and url.endswith("/"):
+===BUG===
+summary: follows links from pages that are already at max_depth
+runtime: With max_depth 2, the pages at depth 2 pass the > test (2 > 2 is false), so their links are followed and depth-3 pages such as /downloads and /docs/api/auth land in the result. crawl("/docs", 0) returns three pages instead of one.
+explain: A page at exactly max_depth must not be expanded, so the comparison has to be >=. With > the crawl goes one level too deep.
+---find---
+        if depths[url] > max_depth:
+---replace---
+        if depths[url] >= max_depth:
+===END===

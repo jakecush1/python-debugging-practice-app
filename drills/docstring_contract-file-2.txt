@@ -1,0 +1,136 @@
+===META===
+topic: docstring_contract
+level: file
+try: suggestions(TITLES, "python", limit=2)
+===TITLE===
+Search box helpers
+===TASK===
+The search helpers should match without regard to case, return at most the number of suggestions asked for, and report "not found" as None, as their docstrings say.
+===SETUP===
+TITLES = ["Python basics", "Advanced python typing", "Debugging in Python", "Rust for beginners", "python packaging", "SQL joins", "Testing Python APIs"]
+
+
+def reset():
+    pass
+===CODE===
+"""Helpers behind the course catalogue's search box.
+
+Each function's docstring is its contract. suggest_lines() at the bottom
+relies on all three of the others behaving as documented.
+"""
+
+
+def matches(title, query):
+    """True when query occurs in title, ignoring upper and lower case.
+
+    matches("Python basics", "python") is True. An empty query matches
+    every title.
+    """
+    return query in title
+
+
+def suggestions(titles, query, limit=5):
+    """Return the titles that match query, in their original order.
+
+    At most limit titles are returned, however many match.
+    """
+    found = [title for title in titles if matches(title, query)]
+    return found[:limit + 1]
+
+
+def position(title, query):
+    """Return the index where query first occurs in title, ignoring case.
+
+    Returns None when query does not occur in title at all.
+    """
+    return title.lower().find(query.lower())
+
+
+def highlight(title, query):
+    """Return title with the first occurrence of query in [square brackets].
+
+    A title that does not contain query is returned unchanged.
+    """
+    at = position(title, query)
+    if at is None:
+        return title
+    end = at + len(query)
+    return title[:at] + "[" + title[at:end] + "]" + title[end:]
+
+
+def suggest_lines(titles, query, limit=5):
+    """Return the highlighted suggestions for the dropdown, one line each."""
+    return [highlight(title, query) for title in suggestions(titles, query, limit)]
+
+
+def count_matches(titles, query):
+    """Return how many titles match query."""
+    return len([title for title in titles if matches(title, query)])
+
+
+if __name__ == "__main__":
+    print("matches for 'python':", count_matches(TITLES, "python"))
+    print("top 2:", suggestions(TITLES, "python", limit=2))
+    print("\n".join(suggest_lines(TITLES, "PYTHON", limit=3)))
+    print("no match:", highlight("SQL joins", "python"))
+===HELPERS===
+TITLES
+    Seven course titles. Five contain "python" in some mix of upper and lower case: "Python basics",
+    "Advanced python typing", "Debugging in Python", "python packaging" and "Testing Python APIs".
+===TESTS===
+def test_matches_ignores_case():
+    assert matches("Python basics", "python") and matches("python packaging", "PYTHON"), "matching should ignore case"
+    assert not matches("SQL joins", "python") and matches("SQL joins", ""), "a non-match or the empty query is off"
+
+
+def test_count_matches():
+    assert count_matches(TITLES, "python") == 5, "five titles contain python, got %d" % count_matches(TITLES, "python")
+
+
+def test_suggestions_respect_the_limit():
+    got = suggestions(TITLES, "o", limit=2)
+    assert got == ["Python basics", "Advanced python typing"], "limit=2 should give the first two matches, got %d: %r" % (len(got), got)
+    assert suggestions(TITLES, "sql") == ["SQL joins"] and suggestions(TITLES, "zzz") == [], "a single match or no match is off"
+
+
+def test_position_none_when_missing():
+    assert position("Debugging in Python", "python") == 13 and position("Python basics", "PY") == 0, "position of a match is off"
+    assert position("SQL joins", "python") is None, "no occurrence should give None, got %r" % (position("SQL joins", "python"),)
+
+
+def test_highlight():
+    assert highlight("Debugging in Python", "python") == "Debugging in [Python]", "highlight is off: %r" % (highlight("Debugging in Python", "python"),)
+    assert highlight("SQL joins", "python") == "SQL joins", "a title without the query should come back unchanged, got %r" % (highlight("SQL joins", "python"),)
+
+
+def test_suggest_lines():
+    assert suggest_lines(TITLES, "PYTHON", limit=3) == ["[Python] basics", "Advanced [python] typing", "Debugging in [Python]"], "dropdown lines are off: %r" % (suggest_lines(TITLES, "PYTHON", limit=3),)
+===BUG===
+type: docstring_contract
+summary: the match is case-sensitive although the docstring says case is ignored
+runtime: "python" in "Python basics" is False because of the capital P. Only the two titles written in lower case match, so count_matches(TITLES, "python") returns 2 where 5 is right, and a search typed in capitals finds nothing. No exception.
+explain: The "in" operator compares characters exactly. To ignore case, lower-case both sides first.
+---find---
+    return query in title
+---replace---
+    return query.lower() in title.lower()
+===BUG===
+type: docstring_contract
+summary: returns one more title than the limit
+runtime: found[:limit + 1] keeps limit + 1 items. suggestions(TITLES, "o", limit=2) returns three titles, and the dropdown shows six rows when it asked for five. No exception.
+explain: A slice end is exclusive, so found[:limit] already holds at most limit items.
+---find---
+    return found[:limit + 1]
+---replace---
+    return found[:limit]
+===BUG===
+type: docstring_contract
+summary: passes on str.find()'s -1 where None is promised
+runtime: find() returns -1 when the text is not there. highlight() tests "at is None", which is False for -1, and goes on to slice with it: highlight("SQL joins", "python") returns "SQL join[]oins": the title is cut at the last character, empty brackets are inserted and part of the text is repeated. No exception.
+explain: -1 is a valid index in Python, so it cannot stand in for "not found". The contract says None: convert the -1 before returning.
+---find---
+    return title.lower().find(query.lower())
+---replace---
+    at = title.lower().find(query.lower())
+    return None if at == -1 else at
+===END===

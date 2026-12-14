@@ -1,0 +1,67 @@
+===META===
+topic: dicts_json
+level: drill
+try: dict(DEFAULTS, **{"notifications": {"sms": True}})
+===TITLE===
+Apply a user's settings
+===TASK===
+effective_settings(overrides) should lay the user's overrides over DEFAULTS, keeping every default the user did not change, at any depth.
+===SETUP===
+OVERRIDES = {"theme": "dark", "notifications": {"sms": True}}
+
+
+def reset():
+    pass
+===CODE===
+DEFAULTS = {"theme": "light", "notifications": {"email": True, "sms": False, "push": True}}
+
+
+def effective_settings(overrides):
+    """Return a new dict: DEFAULTS with the user's overrides applied.
+
+    Overrides can be partial at any level: {"notifications": {"sms": True}} keeps the default email and push.
+    """
+    merged = dict(DEFAULTS)
+    merged.update(overrides)
+    return merged
+
+
+def channels(settings):
+    """Return the names of the notification channels that are switched on, sorted."""
+    return sorted(name for name, on in settings["notifications"].items() if on)
+
+
+if __name__ == "__main__":
+    print("channels:", channels(effective_settings(OVERRIDES)))
+===HELPERS===
+OVERRIDES
+    A sample user's saved settings: {"theme": "dark", "notifications": {"sms": True}}.
+DEFAULTS (in your code)
+    The settings every user starts with: theme "light", and notifications with email on, sms off, push on.
+===TESTS===
+def test_nested_override_keeps_the_other_defaults():
+    settings = effective_settings(OVERRIDES)
+    assert settings["notifications"] == {"email": True, "sms": True, "push": True}, "email and push should keep their defaults, got %r" % (settings["notifications"],)
+    assert channels(settings) == ["email", "push", "sms"], "all three channels should be on"
+
+
+def test_top_level_override():
+    assert effective_settings({"theme": "dark"})["theme"] == "dark" and effective_settings({})["theme"] == "light", "theme override is off"
+
+
+def test_defaults_are_not_changed():
+    effective_settings({"notifications": {"email": False}})
+    assert DEFAULTS["notifications"] == {"email": True, "sms": False, "push": True}, "DEFAULTS itself was changed"
+===BUG===
+summary: update() replaces the whole nested dict instead of merging into it
+runtime: update() works one level deep. The user's {"sms": True} replaces the default notifications dict, so the merged settings hold {"notifications": {"sms": True}} and the email and push defaults are gone. channels() returns ["sms"] where all three should be on. No exception.
+explain: dict.update (and {**a, **b}) is a shallow merge: for a key present in both, the second value wins whole. A nested dict has to be merged in its own right, one level down.
+---find---
+    merged.update(overrides)
+---replace---
+    for key, value in overrides.items():
+        if isinstance(value, dict):
+            merged[key] = dict(DEFAULTS.get(key, {}), **value)
+        else:
+            merged[key] = value
+===END===

@@ -1,0 +1,367 @@
+===META===
+topic: boundaries
+level: long
+try: page_count(100), page_count(95)
+===TITLE===
+Paged table view
+===TASK===
+render_page(rows, query) should show the right ten rows for any page, with a correct status line and page links, including on the first page, the last page and a page that is exactly full.
+===SETUP===
+ROWS = [{"id": n, "name": "Customer %03d" % n, "spend": round((n * 37) % 500 + n / 100, 2)} for n in range(1, 96)]
+
+
+def reset():
+    pass
+
+
+def get_rows():
+    return [dict(row) for row in ROWS]
+===CODE===
+"""Paging helpers for the customer table in an admin tool.
+
+Rows are shown PAGE_SIZE at a time and pages are numbered from 1. The
+requested page arrives as text in a query dict, such as {"page": "3"}.
+"""
+
+PAGE_SIZE = 10
+
+
+def parse_page(query):
+    """Return the requested page number as an int.
+
+    A missing value, or one that is not a whole number, gives 1.
+    """
+    value = query.get("page", 1)
+    if not str(value).isdigit():
+        return 1
+    return value
+
+
+def page_count(total, size=PAGE_SIZE):
+    """Return how many pages are needed for total rows. No rows need no pages."""
+    return total // size + 1
+
+
+def clamp_page(page, last):
+    """Return page forced into the range 1..last. With no pages at all the answer is 1."""
+    return max(1, min(page, last))
+
+
+def page_slice(rows, page, size=PAGE_SIZE):
+    """Return the rows shown on a page. Page 1 holds the first `size` rows."""
+    start = page * size
+    return rows[start:start + size]
+
+
+def has_next(page, last):
+    """True when there is a page after this one."""
+    return page < last
+
+
+def has_previous(page):
+    """True when there is a page before this one."""
+    return page > 1
+
+
+def showing(total, page, size=PAGE_SIZE):
+    """Return the status text, such as "Showing 11-20 of 95".
+
+    The second number is the last row really on the page. No rows give
+    "Nothing to show".
+    """
+    if total == 0:
+        return "Nothing to show"
+    first = (page - 1) * size + 1
+    last = page * size
+    return "Showing %d-%d of %d" % (first, last, total)
+
+
+def page_window(current, last, radius=2):
+    """Return the page numbers to offer as links: current plus up to radius pages on each side.
+
+    The numbers never go below 1 or above last.
+    """
+    low = max(1, current - radius)
+    high = min(last, current + radius)
+    return list(range(low, high))
+
+
+def page_links(current, last, radius=2):
+    """Return the link labels for the page bar.
+
+    The current page is shown in brackets, the first and last page are
+    always present, and "..." stands for pages that are left out.
+    """
+    window = page_window(current, last, radius)
+    labels = []
+    if window and window[0] > 1:
+        labels.append("1")
+        if window[0] > 2:
+            labels.append("...")
+    labels.extend("[%d]" % number if number == current else str(number) for number in window)
+    if window and window[-1] < last:
+        if window[-1] < last - 1:
+            labels.append("...")
+        labels.append(str(last))
+    return labels
+
+
+def row_numbers(page, shown, size=PAGE_SIZE):
+    """Return the 1-based row numbers of the rows shown on a page, for a numbered list."""
+    first = (page - 1) * size + 1
+    return list(range(first, first + shown))
+
+
+def is_valid_page(page, last):
+    """True when page is one of the table's pages."""
+    return 1 <= page <= last
+
+
+def neighbours(page, last):
+    """Return (previous page, next page), with None where there is none."""
+    return (page - 1 if has_previous(page) else None, page + 1 if has_next(page, last) else None)
+
+
+def spend_total(rows):
+    """Return the total spend of the rows, rounded to cents."""
+    return round(sum(row["spend"] for row in rows), 2)
+
+
+def jump_targets(last, step=5):
+    """Return the pages offered in the "jump to" menu: 1, then every step-th page, then last."""
+    targets = [1] + list(range(step, last, step))
+    if last > 1:
+        targets.append(last)
+    return targets
+
+
+def find_page(rows, row_id, size=PAGE_SIZE):
+    """Return the page that shows the row with that id, or None when there is no such row."""
+    for position, row in enumerate(rows):
+        if row["id"] == row_id:
+            return position // size + 1
+    return None
+
+
+def filter_rows(rows, text):
+    """Return the rows whose name contains the text, ignoring case."""
+    return [row for row in rows if text.lower() in row["name"].lower()]
+
+
+def sort_rows(rows, key, descending=False):
+    """Return a new list of the rows sorted by a key. The caller's list keeps its order."""
+    rows.sort(key=lambda row: row[key], reverse=descending)
+    return rows
+
+
+def top_spenders(rows, count):
+    """Return the count rows with the highest spend, highest first."""
+    return sort_rows(rows, "spend", descending=True)[:count]
+
+
+def median(values):
+    """Return the median of the values.
+
+    That is the middle value of the sorted list, or the mean of the two
+    middle values when the count is even. Raises ValueError for no values.
+    """
+    if not values:
+        raise ValueError("median of no values")
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        return ordered[middle]
+    return (ordered[middle] + ordered[middle + 1]) / 2
+
+
+def page_summary(rows, page, size=PAGE_SIZE):
+    """Return {"rows", "total", "median"} for the spend of the rows on one page, or None for an empty page."""
+    spends = [row["spend"] for row in page_slice(rows, page, size)]
+    if not spends:
+        return None
+    return {"rows": len(spends), "total": round(sum(spends), 2), "median": round(median(spends), 2)}
+
+
+def truncate(text, width):
+    """Return text cut to at most width characters, ending in "..." when something was cut."""
+    if len(text) <= width:
+        return text
+    return text[:width - 3] + "..."
+
+
+def format_row(row, name_width=12):
+    """Return one table line: id, name cut to name_width, and spend with two decimals."""
+    return "%4d  %-*s  %8.2f" % (row["id"], name_width, truncate(row["name"], name_width), row["spend"])
+
+
+def header_line(name_width=12):
+    """Return the table's heading line, lined up with format_row()."""
+    return "%4s  %-*s  %8s" % ("id", name_width, "name", "spend")
+
+
+def render_page(rows, query, size=PAGE_SIZE):
+    """Return the lines for the page a request asks for.
+
+    The lines are the heading, one line per row, the status text and the
+    page bar. A page number outside the table is moved to the nearest page.
+    """
+    last = page_count(len(rows), size)
+    page = clamp_page(parse_page(query), last)
+    lines = [header_line()]
+    lines.extend(format_row(row) for row in page_slice(rows, page, size))
+    lines.append(showing(len(rows), page, size))
+    lines.append(" ".join(page_links(page, last)))
+    return lines
+
+
+if __name__ == "__main__":
+    rows = get_rows()
+    print("pages for 95 rows:", page_count(len(rows)), "| for 100 rows:", page_count(100))
+    print("page 1 ids:", [row["id"] for row in page_slice(rows, 1)])
+    print("last page:", showing(len(rows), 10), "| links:", " ".join(page_links(10, 10)))
+    print("median of [1, 2, 3, 4]:", median([1, 2, 3, 4]))
+    print("top spenders:", [row["id"] for row in top_spenders(rows, 3)], "| the first row is now id", rows[0]["id"])
+    print("\n".join(render_page(rows, {"page": "10"})))
+===HELPERS===
+get_rows() -> list of dicts
+    A fresh copy of the 95 customer rows: {"id": 1..95, "name": "Customer 001"..., "spend": dollars}, in id order.
+    With 10 rows a page that is 9 full pages and a last page of 5.
+ROWS
+    The data behind get_rows(). Slice it for other sizes: get_rows()[:20] is exactly two full pages.
+===TESTS===
+def _ids(rows):
+    return [row["id"] for row in rows]
+
+
+def test_parse_page_gives_an_int():
+    assert parse_page({"page": "3"}) == 3, "the page should be the int 3, got %r" % (parse_page({"page": "3"}),)
+    assert parse_page({}) == 1 and parse_page({"page": "abc"}) == 1 and parse_page({"page": ""}) == 1 and parse_page({"page": "-2"}) == 1, "a missing or odd value gives page 1"
+
+
+def test_page_count():
+    assert page_count(95) == 10 and page_count(1) == 1 and page_count(101) == 11, "a partly filled last page still counts"
+    assert page_count(100) == 10, "100 rows fill exactly 10 pages, got %r" % (page_count(100),)
+    assert page_count(0) == 0 and page_count(20, 20) == 1, "no rows need no pages, and one full page is one page"
+
+
+def test_page_slice_first_and_last():
+    rows = get_rows()
+    assert _ids(page_slice(rows, 1)) == list(range(1, 11)), "page 1 should show ids 1 to 10, got %r" % (_ids(page_slice(rows, 1)),)
+    assert _ids(page_slice(rows, 10)) == [91, 92, 93, 94, 95], "the last page should show ids 91 to 95, got %r" % (_ids(page_slice(rows, 10)),)
+    assert _ids(page_slice(rows, 2, 4)) == [5, 6, 7, 8] and page_slice(rows, 11) == [], "page 2 of size 4 is ids 5 to 8, and a page past the end is empty"
+
+
+def test_showing_text():
+    assert showing(95, 2) == "Showing 11-20 of 95" and showing(0, 1) == "Nothing to show", "the status text is off: %r" % (showing(95, 2),)
+    assert showing(95, 10) == "Showing 91-95 of 95", "the last page ends at row 95, got %r" % (showing(95, 10),)
+
+
+def test_page_window_and_links():
+    assert page_window(5, 10) == [3, 4, 5, 6, 7], "two pages either side of 5, got %r" % (page_window(5, 10),)
+    assert page_window(1, 10) == [1, 2, 3] and page_window(10, 10) == [8, 9, 10], "the window at the ends is off: %r" % (page_window(10, 10),)
+    assert page_links(5, 10) == ["1", "...", "3", "4", "[5]", "6", "7", "...", "10"] and page_links(2, 3) == ["1", "[2]", "3"], "the page bar is off: %r" % (page_links(5, 10),)
+
+
+def test_median():
+    assert median([5, 1, 3]) == 3, "the middle of three values"
+    assert median([1, 2]) == 1.5, "the median of two values is their mean"
+    assert median([4, 1, 3, 2]) == 2.5, "the two middle values of 1, 2, 3, 4 are 2 and 3, got %r" % (median([4, 1, 3, 2]),)
+    try:
+        median([])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("median([]) should raise ValueError")
+
+
+def test_sorting_leaves_the_rows_alone():
+    rows = get_rows()
+    top = top_spenders(rows, 3)
+    assert _ids(top) == [27, 54, 81], "the three highest spends belong to ids 27, 54 and 81, got %r" % (_ids(top),)
+    assert _ids(rows[:3]) == [1, 2, 3], "top_spenders() reordered the caller's list: it now starts with ids %r" % (_ids(rows[:3]),)
+
+
+def test_render_page():
+    lines = render_page(get_rows(), {"page": "10"})
+    assert len(lines) == 8 and lines[1] == "  91  Customer 091    367.91", "the last page has a heading, 5 rows and 2 footer lines; got %d lines, first row %r" % (len(lines), lines[1] if len(lines) > 1 else None)
+    assert lines[-2:] == ["Showing 91-95 of 95", "1 ... 8 9 [10]"], "the footer is off: %r" % (lines[-2:],)
+    assert render_page(get_rows()[:20], {"page": "7"})[-2:] == ["Showing 11-20 of 20", "1 [2]"], "page 7 of a 2-page table should show page 2: %r" % (render_page(get_rows()[:20], {"page": "7"})[-2:],)
+
+
+def test_small_helpers():
+    rows = get_rows()
+    assert clamp_page(0, 10) == 1 and clamp_page(11, 10) == 10 and clamp_page(4, 0) == 1 and has_next(9, 10) and not has_next(10, 10) and has_previous(2) and not has_previous(1), "clamp_page, has_next or has_previous is off"
+    assert truncate("Customer 001", 12) == "Customer 001" and truncate("Customer 001", 8) == "Custo..." and header_line() == "  id  name             spend", "truncate or header_line is off"
+    assert find_page(rows, 10) == 1 and find_page(rows, 11) == 2 and find_page(rows, 95) == 10 and find_page(rows, 500) is None and jump_targets(12) == [1, 5, 10, 12] and jump_targets(1) == [1], "find_page or jump_targets is off"
+    assert row_numbers(10, 5) == [91, 92, 93, 94, 95] and is_valid_page(10, 10) and not is_valid_page(0, 10) and not is_valid_page(11, 10) and neighbours(1, 10) == (None, 2) and neighbours(10, 10) == (9, None) and spend_total(rows[:2]) == 111.03, "row_numbers, is_valid_page, neighbours or spend_total is off"
+    assert _ids(filter_rows(rows, "customer 09")) == [90, 91, 92, 93, 94, 95] and page_summary(rows, 10) == {"rows": 5, "total": 1709.65, "median": 404.92} and page_summary(rows, 11) is None, "filter_rows or page_summary is off: %r" % (page_summary(rows, 10),)
+===REVIEW===
+purpose: Paging helpers for a customer table: they turn a requested page number into the right slice of rows, a "Showing 11-20 of 95" status line, a page bar with links, and a few extras such as jumping to a row's page and per-page statistics.
+better: Compute the page's first and last row once, in one small Page object, instead of repeating the "(page - 1) * size" arithmetic in several functions that can each be off by one on their own.
+better: Add a test that walks every page and checks that the slices, joined together, are exactly the original rows: it catches every off-by-one in one go, including the exactly-full last page.
+better: Validate the query once at the edge (int, at least 1) and pass a real page number around, so no helper has to wonder whether it was given text.
+===BUG===
+type: types
+summary: the page number is returned as the text it arrived as
+runtime: For {"page": "10"} the function checks that the value is digits and then returns the string "10" itself. render_page() passes it to clamp_page(), where min("10", 10) raises TypeError: '<' not supported between instances of 'int' and 'str'.
+explain: Checking that text looks like a number does not turn it into one. The docstring promises an int: return int(value).
+---find---
+    return value
+---replace---
+    return int(value)
+===BUG===
+type: boundaries
+summary: an exactly full last page is counted as one page more
+runtime: total // size + 1 is right only when there is a remainder. For 95 rows it gives 10, which hides the problem, but for 100 rows it gives 11 and for 0 rows it gives 1: the page bar offers a page that has no rows on it. No exception.
+explain: Rounding up is not "divide and add one". Add size - 1 before the floor division: (total + size - 1) // size.
+---find---
+    return total // size + 1
+---replace---
+    return (total + size - 1) // size
+===BUG===
+type: boundaries
+summary: treats the 1-based page number as a 0-based offset
+runtime: For page 1 the slice starts at 1 * 10 = 10, so page 1 shows ids 11 to 20, every page shows the rows of the page after it, the first ten customers can never be reached and the last page is empty. No exception.
+explain: Pages are numbered from 1 and list positions from 0, so the first row of a page is (page - 1) * size.
+---find---
+    start = page * size
+---replace---
+    start = (page - 1) * size
+===BUG===
+type: boundaries
+summary: the last row number is not capped at the total
+runtime: On the last page, page * size is 100, so the status reads "Showing 91-100 of 95": it claims rows that do not exist. Every full page looks right. No exception.
+explain: A partly filled last page ends at the total, not at the end of the page: min(page * size, total).
+---find---
+    last = page * size
+---replace---
+    last = min(page * size, total)
+===BUG===
+type: boundaries
+summary: range() leaves out its upper end, so the highest page of the window is missing
+runtime: range(low, high) stops before high. page_window(5, 10) gives [3, 4, 5, 6] and loses page 7, and on the last page page_window(10, 10) gives [8, 9]: the current page is not in its own page bar, which reads "1 ... 8 9 10" with nothing marked as current. No exception.
+explain: Both ends of the window are meant to be included, and range() excludes its stop value: range(low, high + 1).
+---find---
+    return list(range(low, high))
+---replace---
+    return list(range(low, high + 1))
+===BUG===
+type: mutable_state
+summary: sorts the caller's list in place
+runtime: rows.sort() reorders the list that was passed in and returns it. After top_spenders(rows, 3) the caller's rows are in spend order, starting with ids 27, 54 and 81, so every page rendered afterwards shows the table in the wrong order. No exception.
+explain: list.sort() changes the list itself; sorted() returns a new one and leaves the original alone, which is what the docstring promises.
+---find---
+    rows.sort(key=lambda row: row[key], reverse=descending)
+    return rows
+---replace---
+    return sorted(rows, key=lambda row: row[key], reverse=descending)
+===BUG===
+type: boundaries
+summary: reads the two middle values one position too far to the right
+runtime: For an even count the two middle values are at positions middle - 1 and middle. The code reads middle and middle + 1: for [1, 2, 3, 4] it averages 3 and 4 and returns 3.5 where 2.5 is right, and for two values it reads position 2 and raises IndexError: list index out of range.
+explain: With an even count n, n // 2 is already the upper of the two middle positions, so its partner is the one before it: ordered[middle - 1] and ordered[middle].
+---find---
+    return (ordered[middle] + ordered[middle + 1]) / 2
+---replace---
+    return (ordered[middle - 1] + ordered[middle]) / 2
+===END===

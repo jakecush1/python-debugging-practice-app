@@ -1,0 +1,60 @@
+===META===
+topic: parsing
+level: drill
+try: ROW.split(",")
+===TITLE===
+Split a CSV line
+===TASK===
+parse_row(line) should split a CSV line into its fields, keeping a quoted field such as "Leeds, UK" in one piece.
+===SETUP===
+ROW = '7,"Leeds, UK",open,"Smith, Jones & Co"'
+
+
+def reset():
+    pass
+===CODE===
+import csv
+import io
+
+
+def write_row(fields):
+    """Return the fields as one CSV line, quoting any field that contains a comma."""
+    buffer = io.StringIO()
+    csv.writer(buffer, lineterminator="").writerow(fields)
+    return buffer.getvalue()
+
+
+def parse_row(line):
+    """Split one CSV line into fields. A quoted field may contain commas: 7,"Leeds, UK",open has three."""
+    return line.split(",")
+
+
+if __name__ == "__main__":
+    print("fields:", parse_row(ROW))
+===HELPERS===
+ROW
+    A sample line: 7,"Leeds, UK",open,"Smith, Jones & Co". It has four fields; two of them contain a comma.
+csv (standard library)
+    csv.reader(lines) yields one list of fields per line and understands quoted fields. It takes any iterable of
+    strings, so csv.reader([line]) reads a single line.
+===TESTS===
+def test_quoted_fields_stay_whole():
+    assert parse_row(ROW) == ["7", "Leeds, UK", "open", "Smith, Jones & Co"], "expected four fields, got %r" % (parse_row(ROW),)
+
+
+def test_plain_line():
+    assert parse_row("a,b,c") == ["a", "b", "c"], "a line without quotes should split on its commas"
+
+
+def test_round_trip():
+    fields = ["12", "York, UK", "closed"]
+    assert parse_row(write_row(fields)) == fields, "a row written by write_row should read back unchanged, got %r" % (parse_row(write_row(fields)),)
+===BUG===
+summary: split(",") cuts inside quoted fields
+runtime: split(",") knows nothing about quotes. The sample row comes back as six pieces, among them '"Leeds' and ' UK"', with the quote characters still attached. Every column after the first quoted field is shifted to the wrong position. No exception.
+explain: CSV quoting needs a real parser. The csv module is already imported: next(csv.reader([line])) returns the fields of one line.
+---find---
+    return line.split(",")
+---replace---
+    return next(csv.reader([line]))
+===END===

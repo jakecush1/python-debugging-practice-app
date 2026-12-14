@@ -1,0 +1,72 @@
+===META===
+topic: retries_limits
+level: drill
+try: fetch_price("lamp", "EUR")
+===TITLE===
+Cache a price lookup
+===TASK===
+price_in(sku, currency) should call the slow fetch_price() once per sku and currency, and still return the right price for each currency.
+===SETUP===
+_RATES = {"USD": 1.0, "EUR": 0.9, "CAD": 1.4}
+_BASE = {"lamp": 40.0, "mug": 12.0}
+FETCHES = []
+
+
+def reset():
+    FETCHES.clear()
+
+
+def fetch_price(sku, currency):
+    FETCHES.append((sku, currency))
+    if len(FETCHES) > 100:
+        raise RuntimeError("fetch_price called more than 100 times (infinite loop?)")
+    return round(_BASE[sku] * _RATES[currency], 2)
+===CODE===
+_cache = {}
+
+
+def price_in(sku, currency):
+    """Return the sku's price in the given currency.
+
+    fetch_price() is slow: each (sku, currency) pair is fetched once, then answered from the cache.
+    """
+    if sku not in _cache:
+        _cache[sku] = fetch_price(sku, currency)
+    return _cache[sku]
+
+
+def price_row(sku, currencies):
+    """Return {currency: price} for one sku."""
+    return {currency: price_in(sku, currency) for currency in currencies}
+
+
+if __name__ == "__main__":
+    print("lamp:", price_row("lamp", ["USD", "EUR", "CAD"]), "| fetches:", len(FETCHES))
+===HELPERS===
+fetch_price(sku, currency) -> float
+    Fake pricing service, pretending to be slow. A lamp is 40.0 USD, 36.0 EUR and 56.0 CAD; a mug is 12.0 USD.
+FETCHES
+    Every (sku, currency) pair that has been fetched, in order.
+===TESTS===
+def test_each_currency_has_its_own_price():
+    assert price_row("lamp", ["USD", "EUR", "CAD"]) == {"USD": 40.0, "EUR": 36.0, "CAD": 56.0}, "lamp prices are off: %r" % (price_row("lamp", ["USD", "EUR", "CAD"]),)
+
+
+def test_second_lookup_comes_from_the_cache():
+    price_in("lamp", "EUR")
+    price_in("lamp", "EUR")
+    price_in("mug", "EUR")
+    assert FETCHES == [("lamp", "EUR"), ("mug", "EUR")], "each sku and currency should be fetched once, got %r" % (FETCHES,)
+===BUG===
+summary: the cache key leaves out the currency
+runtime: The first lookup for a sku stores its price under the sku alone. price_in("lamp", "EUR") then finds "lamp" in the cache and returns the USD price, 40.0, without asking for EUR at all. price_row("lamp", ["USD", "EUR", "CAD"]) returns 40.0 for all three currencies. No exception.
+explain: A cache key has to contain everything the result depends on. Here that is both arguments: the tuple (sku, currency).
+---find---
+    if sku not in _cache:
+        _cache[sku] = fetch_price(sku, currency)
+    return _cache[sku]
+---replace---
+    if (sku, currency) not in _cache:
+        _cache[(sku, currency)] = fetch_price(sku, currency)
+    return _cache[(sku, currency)]
+===END===

@@ -1,0 +1,157 @@
+===META===
+topic: error_handling
+level: file
+try: import_rows(get_rows())
+===TITLE===
+Price list import
+===TASK===
+The importer should price the good rows with tax, name the right sku for each bad row, and raise ValueError from require_clean() when any row failed.
+===SETUP===
+ROWS = [
+    {"sku": "A1", "price": "10.00"},
+    {"sku": "B2", "price": "abc"},
+    {"sku": "C3", "price": "4.50"},
+    {"sku": "D4"},
+    {"sku": "E5", "price": "20"},
+]
+
+
+def reset():
+    pass
+
+
+def get_rows():
+    return [dict(row) for row in ROWS]
+===CODE===
+"""Import a supplier's price list and add tax.
+
+A row is a dict with a sku and a price as text. Rows with a missing or
+unreadable price are reported, and the rest are still imported.
+"""
+
+TAX_RATE = 0.2
+
+
+def parse_price(row):
+    """Return the row's price as a float. Raises ValueError for a missing or unreadable price."""
+    if "price" not in row:
+        raise ValueError("no price")
+    return float(row["price"])
+
+
+def with_tax(price):
+    """Return the price including tax, rounded to cents.
+
+    None means the price is not known yet, and stays None.
+    """
+    try:
+        return round(price * (1 + TAXRATE), 2)
+    except:
+        return None
+
+
+def import_rows(rows):
+    """Import the rows and return (prices, errors).
+
+    prices maps each good row's sku to its price with tax. errors holds
+    one message per bad row, "row <sku>: <reason>", naming that row's sku.
+    """
+    prices = {}
+    errors = []
+    sku = None
+    for row in rows:
+        try:
+            price = parse_price(row)
+            sku = row["sku"]
+            prices[sku] = with_tax(price)
+        except ValueError as error:
+            errors.append("row %s: %s" % (sku, error))
+    return prices, errors
+
+
+def require_clean(errors):
+    """Raise ValueError saying how many rows failed. Do nothing when errors is empty."""
+    if errors:
+        raise
+
+
+def price_lines(prices):
+    """Return one "sku price" line per imported row, in sku order."""
+    return ["%s %.2f" % (sku, prices[sku]) for sku in sorted(prices)]
+
+
+if __name__ == "__main__":
+    prices, errors = import_rows(get_rows())
+    print("\n".join(price_lines(prices)))
+    print("problems:", errors)
+    try:
+        require_clean(errors)
+    except ValueError as error:
+        print("import not clean:", error)
+===HELPERS===
+get_rows() -> list of rows
+    A fresh copy of the five sample rows. B2's price is the text "abc" and D4 has no price at all.
+ROWS
+    The same rows as stored: A1 10.00, B2 "abc", C3 4.50, D4 (no price), E5 20.
+TAX_RATE (in your code)
+    0.2, so a price of 10.00 becomes 12.00.
+===TESTS===
+def test_with_tax():
+    assert with_tax(10.0) == 12.0 and with_tax(4.5) == 5.4, "10.00 with 20 percent tax is 12.00, got %r" % (with_tax(10.0),)
+    assert with_tax(None) is None, "an unknown price stays None"
+
+
+def test_good_rows_are_priced():
+    prices, errors = import_rows(get_rows())
+    assert prices == {"A1": 12.0, "C3": 5.4, "E5": 24.0}, "prices are off: %r" % (prices,)
+
+
+def test_errors_name_the_right_row():
+    prices, errors = import_rows(get_rows())
+    assert len(errors) == 2 and errors[0].startswith("row B2: ") and errors[1] == "row D4: no price", "errors are off: %r" % (errors,)
+
+
+def test_require_clean():
+    require_clean([])
+    try:
+        require_clean(["row B2: x", "row D4: no price"])
+    except ValueError as error:
+        assert "2" in str(error), "the message should say how many rows failed: %s" % error
+        return
+    assert False, "require_clean should raise ValueError when there are errors"
+
+
+def test_price_lines():
+    assert price_lines({"C3": 5.4, "A1": 12.0}) == ["A1 12.00", "C3 5.40"], "price lines are off"
+===BUG===
+type: error_handling
+summary: a bare except hides a misspelled name
+runtime: TAXRATE does not exist; the constant is TAX_RATE. Evaluating it raises NameError, the bare except catches that like anything else, and the function returns None. Every price becomes None, and price_lines() later fails with TypeError: must be real number, not NoneType.
+explain: "except:" with no type catches every error, including the ones that mean the code itself is wrong. Fix the name, and catch only the error the handler is there for: the TypeError from multiplying None.
+---find---
+        return round(price * (1 + TAXRATE), 2)
+    except:
+---replace---
+        return round(price * (1 + TAX_RATE), 2)
+    except TypeError:
+===BUG===
+type: error_handling
+summary: the error message uses the sku of the previous good row
+runtime: sku is assigned after parse_price(), which is the line that raises. When row B2 fails, sku still holds "A1" from the row before, so the message reads "row A1: could not convert string to float: 'abc'". Row D4 is reported as "row C3: no price". No exception.
+explain: Anything the handler needs has to be set before the statement that can fail. Read the sku first, then parse the price.
+---find---
+            price = parse_price(row)
+            sku = row["sku"]
+---replace---
+            sku = row["sku"]
+            price = parse_price(row)
+===BUG===
+type: error_handling
+summary: a bare raise with no exception being handled
+runtime: "raise" on its own re-raises the exception that is currently being handled. Here there is none, so Python raises RuntimeError: No active exception to reraise. The caller is waiting for ValueError and gets a RuntimeError with no useful message.
+explain: Outside an except block, raise needs an exception to raise. The docstring names it: ValueError with the number of failed rows.
+---find---
+        raise
+---replace---
+        raise ValueError("%d rows failed" % len(errors))
+===END===
