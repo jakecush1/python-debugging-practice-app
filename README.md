@@ -1,5 +1,7 @@
 # Python bug drills
 
+**Live:** [jakecushway.ca/python-bug-drills](https://www.jakecushway.ca/python-bug-drills/)
+
 Practice for debugging interviews. Each drill is a Python file with planted bugs. You find the line, say what happens at runtime, say the fix, and then prove the fix against a hidden test. It all runs in the browser: no account, no server, no AI.
 
 - 107 drills with 295 planted bugs, in three sizes: 10–20 lines with 1 bug, 50–80 lines with 2–3 bugs, 200–400 lines with 5–8 bugs
